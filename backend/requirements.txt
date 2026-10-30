@@ -1,0 +1,3 @@
+fastapi[standard]
+tree-sitter
+tree-sitter-cpp
