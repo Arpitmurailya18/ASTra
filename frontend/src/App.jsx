@@ -1,88 +1,182 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import Editor from '@monaco-editor/react';
 
 function App() {
-  // State for 1-to-1 comparison
-  const [code1, setCode1] = useState('// Paste C++ Code 1 here\n');
-  const [code2, setCode2] = useState('// Paste C++ Code 2 here\n');
+  const [code1, setCode1] = useState('// Click a flagged pair below to review their code here.\n');
+  const [code2, setCode2] = useState('// Click a flagged pair below to review their code here.\n');
   const [singleResult, setSingleResult] = useState(null);
 
-  // State for Batch processing
   const [batchResults, setBatchResults] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [fileCache, setFileCache] = useState({});
 
-  // --- 1-to-1 Comparison Logic ---
+  // --- NEW: Monaco Editor References for Decorations ---
+  const editor1Ref = useRef(null);
+  const editor2Ref = useRef(null);
+  const decorations1Ref = useRef(null);
+  const decorations2Ref = useRef(null);
+
+  const handleEditor1Mount = (editor) => {
+    editor1Ref.current = editor;
+    decorations1Ref.current = editor.createDecorationsCollection([]);
+  };
+
+  const handleEditor2Mount = (editor) => {
+    editor2Ref.current = editor;
+    decorations2Ref.current = editor.createDecorationsCollection([]);
+  };
+
+  // --- NEW: The Spatial Highlighting Engine ---
+  const applyHighlights = (blocks1, blocks2) => {
+    // Left Editor
+    if (editor1Ref.current && decorations1Ref.current) {
+      const decs1 = (blocks1 || []).map(b => ({
+        range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
+        options: { 
+          isWholeLine: true, 
+          className: 'moss-highlight', // CSS class we define below
+          overviewRuler: { color: '#f14c4c', position: 1 } // Red tick on the scrollbar
+        }
+      }));
+      decorations1Ref.current.set(decs1);
+    }
+
+    // Right Editor
+    if (editor2Ref.current && decorations2Ref.current) {
+      const decs2 = (blocks2 || []).map(b => ({
+        range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
+        options: { 
+          isWholeLine: true, 
+          className: 'moss-highlight', 
+          overviewRuler: { color: '#f14c4c', position: 1 }
+        }
+      }));
+      decorations2Ref.current.set(decs2);
+    }
+  };
+
   const handleSingleCompare = async () => {
     try {
-      const response = await fetch(import.meta.env.VITE_API_URL + '/compare', {
+      const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(`${API_BASE}/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source_code_1: code1, source_code_2: code2 })
       });
       const data = await response.json();
       setSingleResult(data);
+      // Highlight 1-to-1 tests!
+      applyHighlights(data.shared_blocks_1, data.shared_blocks_2);
     } catch (error) {
-      console.error("API Error:", error);
       alert("Failed to connect to backend!");
     }
   };
 
-  // --- Batch Upload Logic ---
   const handleBatchUpload = async (event) => {
     const files = Array.from(event.target.files);
     if (files.length < 2) {
-      alert("Please select at least 2 files for batch comparison.");
+      alert("Please select at least 2 files.");
       return;
     }
 
     setIsProcessing(true);
-    setBatchResults(null); // Clear previous results
+    setBatchResults(null);
 
-    // 1. Read all files into memory using Promises
+    // Clear old highlights on new upload
+    applyHighlights([], []);
+
     const fileReadPromises = files.map(file => {
       return new Promise((resolve) => {
         const reader = new FileReader();
-        reader.onload = (e) => {
-          resolve({
-            filename: file.name,
-            source_code: e.target.result
-          });
-        };
+        reader.onload = (e) => resolve({ filename: file.name, source_code: e.target.result });
         reader.readAsText(file);
       });
     });
 
-    // 2. Wait for all files to be read
     const parsedFiles = await Promise.all(fileReadPromises);
 
-    // 3. Send the massive payload to FastAPI
+    const newCache = {};
+    parsedFiles.forEach(f => newCache[f.filename] = f.source_code);
+    setFileCache(newCache);
+
     try {
-      const response = await fetch(import.meta.env.VITE_API_URL + '/compare-batch', {
+      const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(`${API_BASE}/compare-batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ files: parsedFiles })
       });
+      
+      if (!response.ok) throw new Error("Backend crashed");
+      
       const data = await response.json();
       setBatchResults(data);
     } catch (error) {
-      console.error("API Error:", error);
       alert("Batch processing failed!");
     } finally {
       setIsProcessing(false);
     }
   };
 
+  const loadPairIntoEditors = (pair) => {
+    setCode1(fileCache[pair.student_1] || '// Code not found');
+    setCode2(fileCache[pair.student_2] || '// Code not found');
+    window.scrollTo({ top: 0, behavior: 'smooth' }); 
+    
+    // Inject the coordinates we got from Python!
+    applyHighlights(pair.shared_blocks_1, pair.shared_blocks_2);
+  };
+
+  const downloadCSV = () => {
+    if (!batchResults || batchResults.suspicious_pairs.length === 0) return;
+    let csvContent = "Student 1,Student 2,Similarity Score (%)\n";
+    batchResults.suspicious_pairs.forEach(pair => {
+      csvContent += `${pair.student_1},${pair.student_2},${pair.similarity_score}\n`;
+    });
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.setAttribute("download", "anti_cheat_report.csv");
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
   return (
     <div style={{ padding: '20px', fontFamily: 'sans-serif', backgroundColor: '#1e1e1e', color: '#d4d4d4', minHeight: '100vh' }}>
+      {/* 
+        NEW: We inject standard CSS directly here so Monaco can find it. 
+        This adds the translucent red background to plagiarized lines.
+      */}
+      <style>{`
+        .moss-highlight {
+          background-color: rgba(241, 76, 76, 0.3) !important;
+        }
+      `}</style>
+
       <h1 style={{ textAlign: 'center', marginBottom: '20px' }}>AST Anti-Cheat Engine</h1>
       
-      {/* 1-to-1 Split Screen */}
       <div style={{ display: 'flex', gap: '20px', height: '40vh' }}>
         <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
-          <Editor height="100%" defaultLanguage="cpp" theme="vs-dark" value={code1} onChange={(val) => setCode1(val)} />
+          <Editor 
+            height="100%" 
+            defaultLanguage="cpp" 
+            theme="vs-dark" 
+            value={code1} 
+            onChange={(val) => setCode1(val)}
+            onMount={handleEditor1Mount} /* NEW: Bind the mounting event */
+          />
         </div>
         <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
-          <Editor height="100%" defaultLanguage="cpp" theme="vs-dark" value={code2} onChange={(val) => setCode2(val)} />
+          <Editor 
+            height="100%" 
+            defaultLanguage="cpp" 
+            theme="vs-dark" 
+            value={code2} 
+            onChange={(val) => setCode2(val)} 
+            onMount={handleEditor2Mount} /* NEW: Bind the mounting event */
+          />
         </div>
       </div>
       
@@ -98,43 +192,42 @@ function App() {
         </div>
       )}
 
-      {/* --- NEW: Batch Processing Dashboard --- */}
       <hr style={{ borderColor: '#333', margin: '40px 0' }} />
       
       <div style={{ textAlign: 'center' }}>
         <h2>Batch Contest Analysis</h2>
-        <p>Upload a folder or select multiple .cpp submissions to find suspicious pairs.</p>
-        
-        {/* Hidden file input styled as a button */}
         <label style={{ display: 'inline-block', padding: '12px 30px', fontSize: '18px', cursor: 'pointer', backgroundColor: '#d16928', color: 'white', borderRadius: '4px', fontWeight: 'bold' }}>
           Select Contest Submissions (.cpp)
-          <input 
-            type="file" 
-            multiple 
-            accept=".cpp" 
-            onChange={handleBatchUpload} 
-            style={{ display: 'none' }} 
-          />
+          <input type="file" multiple accept=".cpp" onChange={handleBatchUpload} style={{ display: 'none' }} />
         </label>
-        
         {isProcessing && <p style={{ color: '#0e639c', marginTop: '15px' }}>Scanning AST logic for all files... this may take a moment.</p>}
       </div>
 
-      {/* Batch Results Table */}
       {batchResults && (
         <div style={{ backgroundColor: '#252526', padding: '20px', borderRadius: '8px', border: '1px solid #333', marginTop: '20px' }}>
-          <h3 style={{ textAlign: 'center', color: '#f14c4c' }}>
-            Found {batchResults.suspicious_pairs.length} Suspicious Pairs 
-            (out of {batchResults.total_comparisons_made} total checks)
-          </h3>
+          
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px' }}>
+            <h3 style={{ color: '#f14c4c', margin: 0 }}>
+              Found {batchResults.suspicious_pairs.length} Suspicious Pairs
+            </h3>
+            
+            {batchResults.suspicious_pairs.length > 0 && (
+              <button 
+                onClick={downloadCSV}
+                style={{ padding: '8px 16px', cursor: 'pointer', backgroundColor: '#238636', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+                ⬇️ Download CSV Report
+              </button>
+            )}
+          </div>
           
           {batchResults.suspicious_pairs.length > 0 ? (
-            <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: '15px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid #444', textAlign: 'left' }}>
                   <th style={{ padding: '10px' }}>Student 1</th>
                   <th style={{ padding: '10px' }}>Student 2</th>
-                  <th style={{ padding: '10px' }}>AST Similarity Score</th>
+                  <th style={{ padding: '10px' }}>Weighted Similarity</th>
+                  <th style={{ padding: '10px' }}>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -143,6 +236,13 @@ function App() {
                     <td style={{ padding: '10px' }}>{pair.student_1}</td>
                     <td style={{ padding: '10px' }}>{pair.student_2}</td>
                     <td style={{ padding: '10px', color: '#f14c4c', fontWeight: 'bold' }}>{pair.similarity_score}%</td>
+                    <td style={{ padding: '10px' }}>
+                      <button 
+                        onClick={() => loadPairIntoEditors(pair)} /* NEW: Pass the whole pair object */
+                        style={{ padding: '6px 12px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px', fontWeight: 'bold' }}>
+                        🔍 View Code
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
