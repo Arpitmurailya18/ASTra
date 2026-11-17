@@ -19,5 +19,5 @@ This project is fully containerized. You do not need to install Python or Node l
 
 1. Clone the repository:
    ```bash
-   git clone [https://github.com/YOUR_USERNAME/code-comparator.git](https://github.com/YOUR_USERNAME/code-comparator.git)
+   git clone [https://github.com/Arpitmurailya18/code-comparator.git](https://github.com/Arpitmurailya18/code-comparator.git)
    cd code-comparator
