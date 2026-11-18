@@ -1,3 +1,4 @@
 fastapi[standard]
 tree-sitter
 tree-sitter-cpp
+python-multipart

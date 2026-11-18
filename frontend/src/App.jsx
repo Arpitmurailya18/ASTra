@@ -9,8 +9,10 @@ function App() {
   const [batchResults, setBatchResults] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [fileCache, setFileCache] = useState({});
+  
+  // NEW: Dynamic similarity threshold state (defaults to 80%)
+  const [threshold, setThreshold] = useState(80);
 
-  // --- NEW: Monaco Editor References for Decorations ---
   const editor1Ref = useRef(null);
   const editor2Ref = useRef(null);
   const decorations1Ref = useRef(null);
@@ -26,22 +28,19 @@ function App() {
     decorations2Ref.current = editor.createDecorationsCollection([]);
   };
 
-  // --- NEW: The Spatial Highlighting Engine ---
   const applyHighlights = (blocks1, blocks2) => {
-    // Left Editor
     if (editor1Ref.current && decorations1Ref.current) {
       const decs1 = (blocks1 || []).map(b => ({
         range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
         options: { 
           isWholeLine: true, 
-          className: 'moss-highlight', // CSS class we define below
-          overviewRuler: { color: '#f14c4c', position: 1 } // Red tick on the scrollbar
+          className: 'moss-highlight',
+          overviewRuler: { color: '#f14c4c', position: 1 }
         }
       }));
       decorations1Ref.current.set(decs1);
     }
 
-    // Right Editor
     if (editor2Ref.current && decorations2Ref.current) {
       const decs2 = (blocks2 || []).map(b => ({
         range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
@@ -65,7 +64,6 @@ function App() {
       });
       const data = await response.json();
       setSingleResult(data);
-      // Highlight 1-to-1 tests!
       applyHighlights(data.shared_blocks_1, data.shared_blocks_2);
     } catch (error) {
       alert("Failed to connect to backend!");
@@ -81,8 +79,6 @@ function App() {
 
     setIsProcessing(true);
     setBatchResults(null);
-
-    // Clear old highlights on new upload
     applyHighlights([], []);
 
     const fileReadPromises = files.map(file => {
@@ -104,7 +100,8 @@ function App() {
       const response = await fetch(`${API_BASE}/compare-batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: parsedFiles })
+        // NEW: Send the selected threshold along with the files
+        body: JSON.stringify({ files: parsedFiles, threshold: Number(threshold) })
       });
       
       if (!response.ok) throw new Error("Backend crashed");
@@ -115,6 +112,43 @@ function App() {
       alert("Batch processing failed!");
     } finally {
       setIsProcessing(false);
+      // Reset input so you can re-upload the same files after moving the slider
+      event.target.value = null;
+    }
+  };
+
+  const handleZipUpload = async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    setIsProcessing(true);
+    setBatchResults(null);
+    applyHighlights([], []);
+
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("threshold", threshold);
+
+    try {
+      const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(`${API_BASE}/compare-zip`, {
+        method: 'POST',
+        body: formData // Do NOT set Content-Type manually; browser sets multipart boundary
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        alert(data.detail || "ZIP processing failed!");
+        return;
+      }
+
+      setFileCache(data.files_content || {});
+      setBatchResults(data);
+    } catch (error) {
+      alert("Failed to upload ZIP to backend!");
+    } finally {
+      setIsProcessing(false);
+      event.target.value = null;
     }
   };
 
@@ -122,8 +156,6 @@ function App() {
     setCode1(fileCache[pair.student_1] || '// Code not found');
     setCode2(fileCache[pair.student_2] || '// Code not found');
     window.scrollTo({ top: 0, behavior: 'smooth' }); 
-    
-    // Inject the coordinates we got from Python!
     applyHighlights(pair.shared_blocks_1, pair.shared_blocks_2);
   };
 
@@ -145,10 +177,6 @@ function App() {
 
   return (
     <div style={{ padding: '20px', fontFamily: 'sans-serif', backgroundColor: '#1e1e1e', color: '#d4d4d4', minHeight: '100vh' }}>
-      {/* 
-        NEW: We inject standard CSS directly here so Monaco can find it. 
-        This adds the translucent red background to plagiarized lines.
-      */}
       <style>{`
         .moss-highlight {
           background-color: rgba(241, 76, 76, 0.3) !important;
@@ -165,7 +193,7 @@ function App() {
             theme="vs-dark" 
             value={code1} 
             onChange={(val) => setCode1(val)}
-            onMount={handleEditor1Mount} /* NEW: Bind the mounting event */
+            onMount={handleEditor1Mount}
           />
         </div>
         <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
@@ -175,7 +203,7 @@ function App() {
             theme="vs-dark" 
             value={code2} 
             onChange={(val) => setCode2(val)} 
-            onMount={handleEditor2Mount} /* NEW: Bind the mounting event */
+            onMount={handleEditor2Mount}
           />
         </div>
       </div>
@@ -188,7 +216,9 @@ function App() {
 
       {singleResult && (
         <div style={{ backgroundColor: '#252526', padding: '15px', borderRadius: '8px', border: '1px solid #333', textAlign: 'center', marginBottom: '40px' }}>
-          <h3 style={{ color: singleResult.similarity_score > 80 ? '#f14c4c' : '#89d185' }}>Pair Similarity: {singleResult.similarity_score}%</h3>
+          <h3 style={{ color: singleResult.similarity_score >= threshold ? '#f14c4c' : '#89d185' }}>
+            Pair Similarity: {singleResult.similarity_score}%
+          </h3>
         </div>
       )}
 
@@ -196,6 +226,27 @@ function App() {
       
       <div style={{ textAlign: 'center' }}>
         <h2>Batch Contest Analysis</h2>
+
+        {/* NEW: Similarity Threshold Slider */}
+        <div style={{ margin: '15px auto 25px', maxWidth: '400px', backgroundColor: '#252526', padding: '15px', borderRadius: '8px', border: '1px solid #333' }}>
+          <label style={{ display: 'block', marginBottom: '8px', fontWeight: 'bold' }}>
+            Flag Similarity Threshold: <span style={{ color: '#f14c4c' }}>{threshold}%</span>
+          </label>
+          <input 
+            type="range" 
+            min="50" 
+            max="100" 
+            value={threshold} 
+            onChange={(e) => setThreshold(e.target.value)}
+            style={{ width: '100%', cursor: 'pointer' }}
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#888', marginTop: '4px' }}>
+            <span>50% (Strict)</span>
+            <span>80% (Default)</span>
+            <span>100% (Exact)</span>
+          </div>
+        </div>
+
         <label style={{ display: 'inline-block', padding: '12px 30px', fontSize: '18px', cursor: 'pointer', backgroundColor: '#d16928', color: 'white', borderRadius: '4px', fontWeight: 'bold' }}>
           Select Contest Submissions (.cpp)
           <input type="file" multiple accept=".cpp" onChange={handleBatchUpload} style={{ display: 'none' }} />
@@ -203,13 +254,31 @@ function App() {
         {isProcessing && <p style={{ color: '#0e639c', marginTop: '15px' }}>Scanning AST logic for all files... this may take a moment.</p>}
       </div>
 
+       <div style={{ display: 'flex', justifyContent: 'center', gap: '15px', flexWrap: 'wrap' }}>
+          <label style={{ display: 'inline-block', padding: '12px 24px', fontSize: '16px', cursor: 'pointer', backgroundColor: '#d16928', color: 'white', borderRadius: '4px', fontWeight: 'bold' }}>
+            Select Multiple Files (.cpp)
+            <input type="file" multiple accept=".cpp" onChange={handleBatchUpload} style={{ display: 'none' }} />
+          </label>
+
+          <label style={{ display: 'inline-block', padding: '12px 24px', fontSize: '16px', cursor: 'pointer', backgroundColor: '#6f42c1', color: 'white', borderRadius: '4px', fontWeight: 'bold' }}>
+            📦 Upload Contest Archive (.zip)
+            <input type="file" accept=".zip" onChange={handleZipUpload} style={{ display: 'none' }} />
+          </label>
+        </div>
+
       {batchResults && (
         <div style={{ backgroundColor: '#252526', padding: '20px', borderRadius: '8px', border: '1px solid #333', marginTop: '20px' }}>
           
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px' }}>
-            <h3 style={{ color: '#f14c4c', margin: 0 }}>
-              Found {batchResults.suspicious_pairs.length} Suspicious Pairs
-            </h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h3 style={{ color: '#f14c4c', margin: 0 }}>
+                Found {batchResults.suspicious_pairs.length} Suspicious Pairs (≥ {threshold}%)
+              </h3>
+              {/* NEW: Boilerplate Stats Display */}
+              <p style={{ margin: '5px 0 0', fontSize: '13px', color: '#89d185' }}>
+                Total checks: {batchResults.total_comparisons_made} | Auto-ignored boilerplate subtrees: <strong>{batchResults.boilerplate_subtrees_ignored}</strong>
+              </p>
+            </div>
             
             {batchResults.suspicious_pairs.length > 0 && (
               <button 
@@ -238,7 +307,7 @@ function App() {
                     <td style={{ padding: '10px', color: '#f14c4c', fontWeight: 'bold' }}>{pair.similarity_score}%</td>
                     <td style={{ padding: '10px' }}>
                       <button 
-                        onClick={() => loadPairIntoEditors(pair)} /* NEW: Pass the whole pair object */
+                        onClick={() => loadPairIntoEditors(pair)}
                         style={{ padding: '6px 12px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px', fontWeight: 'bold' }}>
                         🔍 View Code
                       </button>
@@ -248,7 +317,7 @@ function App() {
               </tbody>
             </table>
           ) : (
-            <p style={{ textAlign: 'center', color: '#89d185' }}>No suspicious activity detected in this batch.</p>
+            <p style={{ textAlign: 'center', color: '#89d185' }}>No suspicious activity detected above {threshold}%.</p>
           )}
         </div>
       )}
