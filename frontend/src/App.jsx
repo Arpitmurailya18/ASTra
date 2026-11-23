@@ -1,5 +1,7 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import Editor from '@monaco-editor/react';
+
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
 function App() {
   const [code1, setCode1] = useState('// Click a flagged pair below to review their code here.\n');
@@ -9,9 +11,17 @@ function App() {
   const [batchResults, setBatchResults] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [fileCache, setFileCache] = useState({});
-  
-  // NEW: Dynamic similarity threshold state (defaults to 80%)
   const [threshold, setThreshold] = useState(80);
+
+  // --- Auth & History State ---
+  const [token, setToken] = useState(() => localStorage.getItem('token') || '');
+  const [userEmail, setUserEmail] = useState(() => localStorage.getItem('userEmail') || '');
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [history, setHistory] = useState([]);
 
   const editor1Ref = useRef(null);
   const editor2Ref = useRef(null);
@@ -28,12 +38,113 @@ function App() {
     decorations2Ref.current = editor.createDecorationsCollection([]);
   };
 
+  // --- Fetch Saved Scan History ---
+  const fetchHistory = async (activeToken = token) => {
+    if (!activeToken) {
+      setHistory([]);
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/history`, {
+        headers: { Authorization: `Bearer ${activeToken}` }
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        setHistory(data);
+      }
+    } catch (err) {
+      console.error('Failed to fetch history:', err);
+    }
+  };
+
+  useEffect(() => {
+    fetchHistory(token);
+  }, [token]);
+
+  // --- Auth Handlers ---
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    const endpoint = authMode === 'login' ? '/login' : '/register';
+
+    try {
+      const res = await fetch(`${API_BASE}${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: emailInput, password: passwordInput })
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        setAuthError(data.detail || 'Authentication failed.');
+        return;
+      }
+
+      localStorage.setItem('token', data.access_token);
+      localStorage.setItem('userEmail', data.email);
+      setToken(data.access_token);
+      setUserEmail(data.email);
+      setShowAuthModal(false);
+      setEmailInput('');
+      setPasswordInput('');
+    } catch (err) {
+      setAuthError('Could not connect to backend.');
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('userEmail');
+    setToken('');
+    setUserEmail('');
+    setHistory([]);
+  };
+
+  // --- History Load / Delete Handlers ---
+  const handleLoadHistoryScan = async (scanId, savedThreshold) => {
+    try {
+      const res = await fetch(`${API_BASE}/history/${scanId}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) {
+        alert('Failed to load saved scan.');
+        return;
+      }
+      const data = await res.json();
+      setThreshold(savedThreshold);
+      setFileCache(data.files_content || {});
+      setBatchResults(data);
+      applyHighlights([], []);
+    } catch (err) {
+      alert('Error loading scan from history.');
+    }
+  };
+
+  const handleDeleteHistoryScan = async (scanId) => {
+    try {
+      const res = await fetch(`${API_BASE}/history/${scanId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        setHistory(prev => prev.filter(item => item.id !== scanId));
+      }
+    } catch (err) {
+      alert('Failed to delete scan.');
+    }
+  };
+
+  // --- Monaco Highlighting ---
   const applyHighlights = (blocks1, blocks2) => {
     if (editor1Ref.current && decorations1Ref.current) {
       const decs1 = (blocks1 || []).map(b => ({
         range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
-        options: { 
-          isWholeLine: true, 
+        options: {
+          isWholeLine: true,
           className: 'moss-highlight',
           overviewRuler: { color: '#f14c4c', position: 1 }
         }
@@ -44,9 +155,9 @@ function App() {
     if (editor2Ref.current && decorations2Ref.current) {
       const decs2 = (blocks2 || []).map(b => ({
         range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
-        options: { 
-          isWholeLine: true, 
-          className: 'moss-highlight', 
+        options: {
+          isWholeLine: true,
+          className: 'moss-highlight',
           overviewRuler: { color: '#f14c4c', position: 1 }
         }
       }));
@@ -56,7 +167,6 @@ function App() {
 
   const handleSingleCompare = async () => {
     try {
-      const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
       const response = await fetch(`${API_BASE}/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -66,14 +176,14 @@ function App() {
       setSingleResult(data);
       applyHighlights(data.shared_blocks_1, data.shared_blocks_2);
     } catch (error) {
-      alert("Failed to connect to backend!");
+      alert('Failed to connect to backend!');
     }
   };
 
   const handleBatchUpload = async (event) => {
     const files = Array.from(event.target.files);
     if (files.length < 2) {
-      alert("Please select at least 2 files.");
+      alert('Please select at least 2 files.');
       return;
     }
 
@@ -90,29 +200,29 @@ function App() {
     });
 
     const parsedFiles = await Promise.all(fileReadPromises);
-
     const newCache = {};
-    parsedFiles.forEach(f => newCache[f.filename] = f.source_code);
+    parsedFiles.forEach(f => { newCache[f.filename] = f.source_code; });
     setFileCache(newCache);
 
     try {
-      const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
       const response = await fetch(`${API_BASE}/compare-batch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // NEW: Send the selected threshold along with the files
+        headers,
         body: JSON.stringify({ files: parsedFiles, threshold: Number(threshold) })
       });
-      
-      if (!response.ok) throw new Error("Backend crashed");
-      
+
+      if (!response.ok) throw new Error('Backend crashed');
+
       const data = await response.json();
       setBatchResults(data);
+      if (token) fetchHistory(token);
     } catch (error) {
-      alert("Batch processing failed!");
+      alert('Batch processing failed!');
     } finally {
       setIsProcessing(false);
-      // Reset input so you can re-upload the same files after moving the slider
       event.target.value = null;
     }
   };
@@ -126,26 +236,30 @@ function App() {
     applyHighlights([], []);
 
     const formData = new FormData();
-    formData.append("file", file);
-    formData.append("threshold", threshold);
+    formData.append('file', file);
+    formData.append('threshold', threshold);
 
     try {
-      const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const headers = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
       const response = await fetch(`${API_BASE}/compare-zip`, {
         method: 'POST',
-        body: formData // Do NOT set Content-Type manually; browser sets multipart boundary
+        headers,
+        body: formData
       });
 
       const data = await response.json();
       if (!response.ok) {
-        alert(data.detail || "ZIP processing failed!");
+        alert(data.detail || 'ZIP processing failed!');
         return;
       }
 
       setFileCache(data.files_content || {});
       setBatchResults(data);
+      if (token) fetchHistory(token);
     } catch (error) {
-      alert("Failed to upload ZIP to backend!");
+      alert('Failed to upload ZIP to backend!');
     } finally {
       setIsProcessing(false);
       event.target.value = null;
@@ -155,21 +269,21 @@ function App() {
   const loadPairIntoEditors = (pair) => {
     setCode1(fileCache[pair.student_1] || '// Code not found');
     setCode2(fileCache[pair.student_2] || '// Code not found');
-    window.scrollTo({ top: 0, behavior: 'smooth' }); 
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     applyHighlights(pair.shared_blocks_1, pair.shared_blocks_2);
   };
 
   const downloadCSV = () => {
     if (!batchResults || batchResults.suspicious_pairs.length === 0) return;
-    let csvContent = "Student 1,Student 2,Similarity Score (%)\n";
+    let csvContent = 'Student 1,Student 2,Similarity Score (%)\n';
     batchResults.suspicious_pairs.forEach(pair => {
       csvContent += `${pair.student_1},${pair.student_2},${pair.similarity_score}\n`;
     });
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
+    const link = document.createElement('a');
     link.href = url;
-    link.setAttribute("download", "anti_cheat_report.csv");
+    link.setAttribute('download', 'anti_cheat_report.csv');
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -183,31 +297,99 @@ function App() {
         }
       `}</style>
 
-      <h1 style={{ textAlign: 'center', marginBottom: '20px' }}>AST Anti-Cheat Engine</h1>
-      
+      {/* Top Navigation & Auth Bar */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', borderBottom: '1px solid #333', paddingBottom: '12px' }}>
+        <h1 style={{ margin: 0, fontSize: '24px' }}>AST Anti-Cheat Engine</h1>
+        <div>
+          {token ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span style={{ fontSize: '14px', color: '#89d185' }}>● {userEmail}</span>
+              <button
+                onClick={handleLogout}
+                style={{ padding: '6px 14px', cursor: 'pointer', backgroundColor: '#3a3d41', color: 'white', border: '1px solid #555', borderRadius: '4px' }}>
+                Logout
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); }}
+                style={{ padding: '6px 14px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+                Login
+              </button>
+              <button
+                onClick={() => { setAuthMode('register'); setAuthError(''); setShowAuthModal(true); }}
+                style={{ padding: '6px 14px', cursor: 'pointer', backgroundColor: '#238636', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+                Register
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Auth Modal */}
+      {showAuthModal && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.7)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000 }}>
+          <div style={{ backgroundColor: '#252526', padding: '24px', borderRadius: '8px', border: '1px solid #444', width: '340px' }}>
+            <h2 style={{ marginTop: 0 }}>{authMode === 'login' ? 'Login' : 'Create Account'}</h2>
+            <form onSubmit={handleAuthSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <input
+                type="email"
+                placeholder="Email"
+                required
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                style={{ padding: '10px', backgroundColor: '#1e1e1e', color: 'white', border: '1px solid #444', borderRadius: '4px' }}
+              />
+              <input
+                type="password"
+                placeholder="Password (min 6 chars)"
+                required
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                style={{ padding: '10px', backgroundColor: '#1e1e1e', color: 'white', border: '1px solid #444', borderRadius: '4px' }}
+              />
+              {authError && <div style={{ color: '#f14c4c', fontSize: '13px' }}>{authError}</div>}
+              <button
+                type="submit"
+                style={{ padding: '10px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+                {authMode === 'login' ? 'Sign In' : 'Sign Up'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAuthModal(false)}
+                style={{ padding: '8px', cursor: 'pointer', backgroundColor: 'transparent', color: '#aaa', border: '1px solid #444', borderRadius: '4px' }}>
+                Cancel
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Monaco Editors */}
       <div style={{ display: 'flex', gap: '20px', height: '40vh' }}>
         <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
-          <Editor 
-            height="100%" 
-            defaultLanguage="cpp" 
-            theme="vs-dark" 
-            value={code1} 
+          <Editor
+            height="100%"
+            defaultLanguage="cpp"
+            theme="vs-dark"
+            value={code1}
             onChange={(val) => setCode1(val)}
             onMount={handleEditor1Mount}
           />
         </div>
         <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
-          <Editor 
-            height="100%" 
-            defaultLanguage="cpp" 
-            theme="vs-dark" 
-            value={code2} 
-            onChange={(val) => setCode2(val)} 
+          <Editor
+            height="100%"
+            defaultLanguage="cpp"
+            theme="vs-dark"
+            value={code2}
+            onChange={(val) => setCode2(val)}
             onMount={handleEditor2Mount}
           />
         </div>
       </div>
-      
+
       <div style={{ textAlign: 'center', margin: '20px 0' }}>
         <button onClick={handleSingleCompare} style={{ padding: '10px 20px', fontSize: '16px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '4px' }}>
           Compare Pair
@@ -223,20 +405,20 @@ function App() {
       )}
 
       <hr style={{ borderColor: '#333', margin: '40px 0' }} />
-      
+
+      {/* Batch & ZIP Upload Section */}
       <div style={{ textAlign: 'center' }}>
         <h2>Batch Contest Analysis</h2>
 
-        {/* NEW: Similarity Threshold Slider */}
         <div style={{ margin: '15px auto 25px', maxWidth: '400px', backgroundColor: '#252526', padding: '15px', borderRadius: '8px', border: '1px solid #333' }}>
           <label style={{ display: 'block', marginBottom: '8px', fontWeight: 'bold' }}>
             Flag Similarity Threshold: <span style={{ color: '#f14c4c' }}>{threshold}%</span>
           </label>
-          <input 
-            type="range" 
-            min="50" 
-            max="100" 
-            value={threshold} 
+          <input
+            type="range"
+            min="50"
+            max="100"
+            value={threshold}
             onChange={(e) => setThreshold(e.target.value)}
             style={{ width: '100%', cursor: 'pointer' }}
           />
@@ -247,14 +429,7 @@ function App() {
           </div>
         </div>
 
-        <label style={{ display: 'inline-block', padding: '12px 30px', fontSize: '18px', cursor: 'pointer', backgroundColor: '#d16928', color: 'white', borderRadius: '4px', fontWeight: 'bold' }}>
-          Select Contest Submissions (.cpp)
-          <input type="file" multiple accept=".cpp" onChange={handleBatchUpload} style={{ display: 'none' }} />
-        </label>
-        {isProcessing && <p style={{ color: '#0e639c', marginTop: '15px' }}>Scanning AST logic for all files... this may take a moment.</p>}
-      </div>
-
-       <div style={{ display: 'flex', justifyContent: 'center', gap: '15px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: '15px', flexWrap: 'wrap' }}>
           <label style={{ display: 'inline-block', padding: '12px 24px', fontSize: '16px', cursor: 'pointer', backgroundColor: '#d16928', color: 'white', borderRadius: '4px', fontWeight: 'bold' }}>
             Select Multiple Files (.cpp)
             <input type="file" multiple accept=".cpp" onChange={handleBatchUpload} style={{ display: 'none' }} />
@@ -266,29 +441,31 @@ function App() {
           </label>
         </div>
 
+        {isProcessing && <p style={{ color: '#0e639c', marginTop: '15px' }}>Scanning AST logic for all files... this may take a moment.</p>}
+      </div>
+
+      {/* Active Batch Results Table */}
       {batchResults && (
         <div style={{ backgroundColor: '#252526', padding: '20px', borderRadius: '8px', border: '1px solid #333', marginTop: '20px' }}>
-          
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px', flexWrap: 'wrap', gap: '10px' }}>
             <div>
               <h3 style={{ color: '#f14c4c', margin: 0 }}>
                 Found {batchResults.suspicious_pairs.length} Suspicious Pairs (≥ {threshold}%)
               </h3>
-              {/* NEW: Boilerplate Stats Display */}
               <p style={{ margin: '5px 0 0', fontSize: '13px', color: '#89d185' }}>
                 Total checks: {batchResults.total_comparisons_made} | Auto-ignored boilerplate subtrees: <strong>{batchResults.boilerplate_subtrees_ignored}</strong>
               </p>
             </div>
-            
+
             {batchResults.suspicious_pairs.length > 0 && (
-              <button 
+              <button
                 onClick={downloadCSV}
                 style={{ padding: '8px 16px', cursor: 'pointer', backgroundColor: '#238636', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
                 ⬇️ Download CSV Report
               </button>
             )}
           </div>
-          
+
           {batchResults.suspicious_pairs.length > 0 ? (
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
@@ -306,7 +483,7 @@ function App() {
                     <td style={{ padding: '10px' }}>{pair.student_2}</td>
                     <td style={{ padding: '10px', color: '#f14c4c', fontWeight: 'bold' }}>{pair.similarity_score}%</td>
                     <td style={{ padding: '10px' }}>
-                      <button 
+                      <button
                         onClick={() => loadPairIntoEditors(pair)}
                         style={{ padding: '6px 12px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px', fontWeight: 'bold' }}>
                         🔍 View Code
@@ -318,6 +495,54 @@ function App() {
             </table>
           ) : (
             <p style={{ textAlign: 'center', color: '#89d185' }}>No suspicious activity detected above {threshold}%.</p>
+          )}
+        </div>
+      )}
+
+      {/* Saved Scan History Panel */}
+      {token && (
+        <div style={{ backgroundColor: '#252526', padding: '20px', borderRadius: '8px', border: '1px solid #333', marginTop: '30px' }}>
+          <h3 style={{ marginTop: 0 }}>Saved Scan History</h3>
+          {history.length === 0 ? (
+            <p style={{ color: '#888', marginBottom: 0 }}>No saved scans yet. Run a batch or ZIP scan while logged in to save it automatically.</p>
+          ) : (
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid #444', textAlign: 'left' }}>
+                  <th style={{ padding: '10px' }}>Scan Name</th>
+                  <th style={{ padding: '10px' }}>Threshold</th>
+                  <th style={{ padding: '10px' }}>Flagged</th>
+                  <th style={{ padding: '10px' }}>Date</th>
+                  <th style={{ padding: '10px' }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.map((item) => (
+                  <tr key={item.id} style={{ borderBottom: '1px solid #333' }}>
+                    <td style={{ padding: '10px' }}>{item.scan_name}</td>
+                    <td style={{ padding: '10px' }}>{item.threshold}%</td>
+                    <td style={{ padding: '10px', color: item.flagged_count > 0 ? '#f14c4c' : '#89d185', fontWeight: 'bold' }}>
+                      {item.flagged_count}
+                    </td>
+                    <td style={{ padding: '10px', fontSize: '13px', color: '#aaa' }}>
+                      {new Date(item.created_at).toLocaleString()}
+                    </td>
+                    <td style={{ padding: '10px', display: 'flex', gap: '8px' }}>
+                      <button
+                        onClick={() => handleLoadHistoryScan(item.id, item.threshold)}
+                        style={{ padding: '5px 10px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px' }}>
+                        Load
+                      </button>
+                      <button
+                        onClick={() => handleDeleteHistoryScan(item.id)}
+                        style={{ padding: '5px 10px', cursor: 'pointer', backgroundColor: '#a1260d', color: 'white', border: 'none', borderRadius: '3px' }}>
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </div>
       )}

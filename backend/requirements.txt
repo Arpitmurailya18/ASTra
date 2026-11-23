@@ -2,3 +2,6 @@ fastapi[standard]
 tree-sitter
 tree-sitter-cpp
 python-multipart
+sqlalchemy
+bcrypt
+PyJWT

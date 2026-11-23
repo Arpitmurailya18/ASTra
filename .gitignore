@@ -10,3 +10,4 @@ frontend/dist/
 # Environment Variables & OS Files
 .env
 .DS_Store
+backend/*.db
