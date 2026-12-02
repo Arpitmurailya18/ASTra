@@ -5,7 +5,7 @@ A high-performance, full-stack application built for competitive programming org
 Unlike traditional string-matching tools, this engine uses **Abstract Syntax Trees (AST)** via Tree-sitter to analyze the mathematical and logical structure of the code. It successfully defeats common cheating tactics like variable renaming and whitespace manipulation.
 
 ## ✨ Features
-* **Pairwise Batch Processing:** Upload a folder of 50+ `.cpp` submissions, and the engine automatically calculates `N(N-1)/2` combinations in memory.
+* **Pairwise Batch Processing:** Upload a folder of 1000+ `.cpp` submissions, and the engine automatically calculates `N(N-1)/2` combinations in memory.
 * **Weighted Spatial Highlighting:** Identifies identical logic blocks (like nested loops or arrays) and uses Monaco Editor's Decoration API to visually highlight the exact copied lines, similar to Stanford's MOSS.
 * **CSV Reporting:** Instantly export flagged suspicious pairs to a CSV file.
 
