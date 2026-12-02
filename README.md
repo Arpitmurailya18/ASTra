@@ -1,4 +1,4 @@
-# AST Code Comparator (Anti-Cheat Engine)
+# ASTra — AST-Based C++ Code Similarity & Anti-Plagiarism Engine
 
 A high-performance, full-stack application built for competitive programming organizers to detect structural plagiarism in C++ submissions. 
 
