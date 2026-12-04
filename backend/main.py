@@ -1,8 +1,9 @@
 import io
 import json
+import uuid
 import zipfile
+import threading
 from typing import List, Optional
-from itertools import combinations
 
 import jwt
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, status
@@ -11,7 +12,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from database import engine, Base, get_db
+from database import engine, Base, get_db, SessionLocal
 from models import User, ScanHistory
 from auth import (
     hash_password,
@@ -21,9 +22,12 @@ from auth import (
     SECRET_KEY,
     ALGORITHM,
 )
-from engine import analyze_code, find_boilerplate_hashes, compare_universal_fingerprints
+from engine import (
+    analyze_code,
+    compare_universal_fingerprints,
+    run_fast_batch_engine,
+)
 
-# Create SQLite tables automatically on startup
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
@@ -38,11 +42,16 @@ app.add_middleware(
 
 optional_security = HTTPBearer(auto_error=False)
 
+# --- In-Memory Job Tracker & Concurrency Lock ---
+JOBS = {}
+JOB_LOCK = threading.Lock()
+ACTIVE_JOB_ID = None
+
+
 def get_optional_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_security),
     db: Session = Depends(get_db),
 ) -> Optional[User]:
-    """Returns the logged-in User if a valid Bearer token is sent, otherwise None."""
     if not credentials:
         return None
     try:
@@ -100,54 +109,86 @@ def login(req: AuthRequest, db: Session = Depends(get_db)):
     return {"access_token": token, "email": user.email}
 
 
-# --- Core Comparison Logic ---
-def run_batch_analysis(file_dict: dict, threshold: float):
-    fingerprints = {name: analyze_code(code) for name, code in file_dict.items()}
-    boilerplate_hashes = find_boilerplate_hashes(fingerprints, max_doc_freq=0.5)
-    results = []
+# --- Background Worker ---
+def execute_scan_job(job_id: str, file_dict: dict, threshold: float, scan_name: str, user_id: Optional[int]):
+    global ACTIVE_JOB_ID
 
-    for (name1, fp1), (name2, fp2) in combinations(fingerprints.items(), 2):
-        score, match1, match2 = compare_universal_fingerprints(
-            fp1, fp2, ignored_hashes=boilerplate_hashes
+    def update_progress(pct: int, msg: str):
+        JOBS[job_id]["progress"] = pct
+        JOBS[job_id]["message"] = msg
+
+    try:
+        result = run_fast_batch_engine(
+            file_dict=file_dict,
+            threshold=threshold,
+            max_doc_freq=0.65,
+            progress_cb=update_progress,
         )
-        if score >= threshold:
-            results.append({
-                "student_1": name1,
-                "student_2": name2,
-                "similarity_score": score,
-                "shared_blocks_1": match1,
-                "shared_blocks_2": match2,
-            })
 
-    results.sort(key=lambda x: x["similarity_score"], reverse=True)
+        # Save to SQLite using a fresh thread-safe session if logged in
+        if user_id is not None:
+            db = SessionLocal()
+            try:
+                record = ScanHistory(
+                    user_id=user_id,
+                    scan_name=scan_name,
+                    threshold=threshold,
+                    total_comparisons=result["total_comparisons_made"],
+                    flagged_count=len(result["suspicious_pairs"]),
+                    boilerplate_ignored=result["boilerplate_subtrees_ignored"],
+                    results_json=json.dumps(result),
+                )
+                db.add(record)
+                db.commit()
+            finally:
+                db.close()
 
-    flagged_names = {r["student_1"] for r in results} | {r["student_2"] for r in results}
-    flagged_files_content = {name: file_dict[name] for name in flagged_names}
+        JOBS[job_id]["status"] = "completed"
+        JOBS[job_id]["progress"] = 100
+        JOBS[job_id]["message"] = "Scan complete."
+        JOBS[job_id]["result"] = result
 
-    return {
-        "suspicious_pairs": results,
-        "total_comparisons_made": len(file_dict) * (len(file_dict) - 1) // 2,
-        "boilerplate_subtrees_ignored": len(boilerplate_hashes),
-        "files_content": flagged_files_content,
-    }
+    except Exception as e:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(e)
+        JOBS[job_id]["message"] = f"Scan failed: {str(e)}"
+    finally:
+        with JOB_LOCK:
+            if ACTIVE_JOB_ID == job_id:
+                ACTIVE_JOB_ID = None
 
 
-def save_scan_if_logged_in(db: Session, user: Optional[User], scan_name: str, threshold: float, result: dict):
-    if not user:
-        return
-    record = ScanHistory(
-        user_id=user.id,
-        scan_name=scan_name,
-        threshold=threshold,
-        total_comparisons=result["total_comparisons_made"],
-        flagged_count=len(result["suspicious_pairs"]),
-        boilerplate_ignored=result["boilerplate_subtrees_ignored"],
-        results_json=json.dumps(result),
+def start_background_scan(file_dict: dict, threshold: float, scan_name: str, user_id: Optional[int]):
+    global ACTIVE_JOB_ID
+
+    with JOB_LOCK:
+        if ACTIVE_JOB_ID is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Another scan is already in progress. Please wait for it to finish."
+            )
+        job_id = str(uuid.uuid4())
+        ACTIVE_JOB_ID = job_id
+        JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "progress": 0,
+            "message": "Starting scan...",
+            "scan_name": scan_name,
+            "result": None,
+            "error": None,
+        }
+
+    worker = threading.Thread(
+        target=execute_scan_job,
+        args=(job_id, file_dict, threshold, scan_name, user_id),
+        daemon=True,
     )
-    db.add(record)
-    db.commit()
+    worker.start()
+    return {"job_id": job_id, "status": "running"}
 
 
+# --- Comparison Endpoints ---
 @app.post("/compare")
 def compare_code(submission: CodeSubmission):
     fp1 = analyze_code(submission.source_code_1)
@@ -163,22 +204,22 @@ def compare_code(submission: CodeSubmission):
 @app.post("/compare-batch")
 def compare_batch(
     submission: BatchSubmission,
-    db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_user),
 ):
     file_dict = {f.filename: f.source_code for f in submission.files}
-    result = run_batch_analysis(file_dict, submission.threshold)
-    save_scan_if_logged_in(
-        db, current_user, f"Batch Scan ({len(file_dict)} files)", submission.threshold, result
+    if len(file_dict) < 2:
+        raise HTTPException(status_code=400, detail="Please upload at least 2 C++ files.")
+
+    user_id = current_user.id if current_user else None
+    return start_background_scan(
+        file_dict, submission.threshold, f"Batch Scan ({len(file_dict)} files)", user_id
     )
-    return result
 
 
 @app.post("/compare-zip")
 async def compare_zip(
     file: UploadFile = File(...),
     threshold: float = Form(80.0),
-    db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_user),
 ):
     if not file.filename.lower().endswith(".zip"):
@@ -200,9 +241,24 @@ async def compare_zip(
     if len(file_dict) < 2:
         raise HTTPException(status_code=400, detail="ZIP archive must contain at least 2 C++ (.cpp) files.")
 
-    result = run_batch_analysis(file_dict, threshold)
-    save_scan_if_logged_in(db, current_user, file.filename, threshold, result)
-    return result
+    user_id = current_user.id if current_user else None
+    return start_background_scan(file_dict, threshold, file.filename, user_id)
+
+
+# --- Job Polling Endpoints ---
+@app.get("/jobs/active")
+def get_active_job():
+    with JOB_LOCK:
+        if ACTIVE_JOB_ID and ACTIVE_JOB_ID in JOBS:
+            return JOBS[ACTIVE_JOB_ID]
+    return {"active": False}
+
+
+@app.get("/jobs/{job_id}")
+def get_job_status(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return JOBS[job_id]
 
 
 # --- Scan History Endpoints (Protected) ---
