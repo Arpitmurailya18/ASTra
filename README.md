@@ -36,6 +36,6 @@ ASTra is a full-stack, Abstract Syntax Tree (AST) plagiarism detection engine bu
 ## Quick Start (Docker Compose)
 
 ```bash
-git clone [https://github.com/](https://github.com/Arpitmurailya18/ASTra.git
+git clone [https://github.com/](https://github.com/)Arpitmurailya18/ASTra.git
 cd ASTra
 docker compose up --build
