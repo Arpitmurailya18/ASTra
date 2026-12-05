@@ -654,7 +654,15 @@ function App() {
                         </span>
                         <span style={{ fontSize: '13px', color: '#aaa' }}>
                           {cluster.pairs.length} connection{cluster.pairs.length > 1 ? 's' : ''} | Max: <strong style={{ color: '#f14c4c' }}>{cluster.max_similarity}%</strong> | Avg: <strong>{cluster.avg_similarity}%</strong>
+                          {cluster.density !== undefined && (
+                            <> | Density: <strong style={{ color: cluster.is_loose_chain ? '#cca700' : '#89d185' }}>{cluster.density}%</strong></>
+                          )}
                         </span>
+                        {cluster.is_loose_chain && (
+                          <span style={{ marginLeft: '10px', backgroundColor: '#5c4600', color: '#ffcc00', border: '1px solid #cca700', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 'bold' }}>
+                            ⚠️ Possible Chain
+                          </span>
+                        )}
                       </div>
                       <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                         {cluster.members.map(member => (

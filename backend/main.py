@@ -1,5 +1,7 @@
 import io
+import os
 import json
+import time
 import uuid
 import zipfile
 import threading
@@ -30,11 +32,27 @@ from engine import (
 
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI()
+app = FastAPI(title="ASTra C++ Plagiarism Engine")
+
+# --- Production Limits ---
+MAX_ZIP_UPLOAD_BYTES = 25 * 1024 * 1024      # 25 MB compressed ZIP limit
+MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024   # 100 MB total extracted text limit (zip-bomb guard)
+MAX_SINGLE_FILE_BYTES = 512 * 1024           # 512 KB per .cpp file
+MAX_FILES_PER_SCAN = 3000                    # Max submissions per batch/ZIP
+JOB_TTL_SECONDS = 1800                       # Evict finished jobs from RAM after 30 mins
+MAX_STORED_JOBS = 10                         # Keep at most 10 completed jobs in memory
+
+# Env-driven CORS so cloud frontends can be added without editing code
+DEFAULT_ORIGINS = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173"
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", DEFAULT_ORIGINS).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -46,6 +64,34 @@ optional_security = HTTPBearer(auto_error=False)
 JOBS = {}
 JOB_LOCK = threading.Lock()
 ACTIVE_JOB_ID = None
+
+
+def cleanup_old_jobs():
+    """Evicts expired or excess completed/failed jobs from RAM (must be called under JOB_LOCK)."""
+    now = time.time()
+    finished_ids = [
+        jid for jid, job in JOBS.items()
+        if jid != ACTIVE_JOB_ID and job["status"] in ("completed", "failed")
+    ]
+
+    # Remove jobs older than TTL
+    for jid in finished_ids:
+        finished_at = JOBS[jid].get("finished_at") or 0
+        if now - finished_at > JOB_TTL_SECONDS:
+            del JOBS[jid]
+
+    # Enforce hard cap on remaining finished jobs
+    remaining = sorted(
+        [
+            (jid, JOBS[jid].get("finished_at") or 0)
+            for jid in JOBS
+            if jid != ACTIVE_JOB_ID and JOBS[jid]["status"] in ("completed", "failed")
+        ],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    for jid, _ in remaining[MAX_STORED_JOBS:]:
+        del JOBS[jid]
 
 
 def get_optional_user(
@@ -78,6 +124,16 @@ class BatchSubmission(BaseModel):
 class CodeSubmission(BaseModel):
     source_code_1: str
     source_code_2: str
+
+
+# --- Health Check ---
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "active_job": ACTIVE_JOB_ID is not None,
+        "jobs_in_memory": len(JOBS),
+    }
 
 
 # --- Auth Endpoints ---
@@ -114,8 +170,9 @@ def execute_scan_job(job_id: str, file_dict: dict, threshold: float, scan_name: 
     global ACTIVE_JOB_ID
 
     def update_progress(pct: int, msg: str):
-        JOBS[job_id]["progress"] = pct
-        JOBS[job_id]["message"] = msg
+        if job_id in JOBS:
+            JOBS[job_id]["progress"] = pct
+            JOBS[job_id]["message"] = msg
 
     try:
         result = run_fast_batch_engine(
@@ -125,7 +182,6 @@ def execute_scan_job(job_id: str, file_dict: dict, threshold: float, scan_name: 
             progress_cb=update_progress,
         )
 
-        # Save to SQLite using a fresh thread-safe session if logged in
         if user_id is not None:
             db = SessionLocal()
             try:
@@ -147,21 +203,25 @@ def execute_scan_job(job_id: str, file_dict: dict, threshold: float, scan_name: 
         JOBS[job_id]["progress"] = 100
         JOBS[job_id]["message"] = "Scan complete."
         JOBS[job_id]["result"] = result
+        JOBS[job_id]["finished_at"] = time.time()
 
     except Exception as e:
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["error"] = str(e)
         JOBS[job_id]["message"] = f"Scan failed: {str(e)}"
+        JOBS[job_id]["finished_at"] = time.time()
     finally:
         with JOB_LOCK:
             if ACTIVE_JOB_ID == job_id:
                 ACTIVE_JOB_ID = None
+            cleanup_old_jobs()
 
 
 def start_background_scan(file_dict: dict, threshold: float, scan_name: str, user_id: Optional[int]):
     global ACTIVE_JOB_ID
 
     with JOB_LOCK:
+        cleanup_old_jobs()
         if ACTIVE_JOB_ID is not None:
             raise HTTPException(
                 status_code=409,
@@ -177,6 +237,7 @@ def start_background_scan(file_dict: dict, threshold: float, scan_name: str, use
             "scan_name": scan_name,
             "result": None,
             "error": None,
+            "finished_at": None,
         }
 
     worker = threading.Thread(
@@ -191,6 +252,10 @@ def start_background_scan(file_dict: dict, threshold: float, scan_name: str, use
 # --- Comparison Endpoints ---
 @app.post("/compare")
 def compare_code(submission: CodeSubmission):
+    if len(submission.source_code_1.encode("utf-8")) > MAX_SINGLE_FILE_BYTES or \
+       len(submission.source_code_2.encode("utf-8")) > MAX_SINGLE_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="Single file exceeds 512 KB limit.")
+
     fp1 = analyze_code(submission.source_code_1)
     fp2 = analyze_code(submission.source_code_2)
     score, match1, match2 = compare_universal_fingerprints(fp1, fp2)
@@ -206,9 +271,24 @@ def compare_batch(
     submission: BatchSubmission,
     current_user: Optional[User] = Depends(get_optional_user),
 ):
-    file_dict = {f.filename: f.source_code for f in submission.files}
-    if len(file_dict) < 2:
+    if len(submission.files) < 2:
         raise HTTPException(status_code=400, detail="Please upload at least 2 C++ files.")
+    if len(submission.files) > MAX_FILES_PER_SCAN:
+        raise HTTPException(status_code=413, detail=f"Batch exceeds maximum limit of {MAX_FILES_PER_SCAN} files.")
+
+    file_dict = {}
+    total_bytes = 0
+    for f in submission.files:
+        size = len(f.source_code.encode("utf-8"))
+        if size > MAX_SINGLE_FILE_BYTES:
+            continue
+        total_bytes += size
+        if total_bytes > MAX_UNCOMPRESSED_BYTES:
+            raise HTTPException(status_code=413, detail="Batch payload exceeds 100 MB limit.")
+        file_dict[f.filename] = f.source_code
+
+    if len(file_dict) < 2:
+        raise HTTPException(status_code=400, detail="At least 2 valid C++ files under 512 KB are required.")
 
     user_id = current_user.id if current_user else None
     return start_background_scan(
@@ -225,16 +305,43 @@ async def compare_zip(
     if not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Please upload a valid .zip file.")
 
-    contents = await file.read()
+    # Bounded read prevents huge uploads from exhausting RAM
+    contents = await file.read(MAX_ZIP_UPLOAD_BYTES + 1)
+    if len(contents) > MAX_ZIP_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="ZIP archive exceeds the 25 MB upload limit.")
+
     file_dict = {}
+    total_uncompressed = 0
 
     try:
         with zipfile.ZipFile(io.BytesIO(contents)) as zf:
             for info in zf.infolist():
                 if info.is_dir() or "__MACOSX" in info.filename or info.filename.startswith("."):
                     continue
-                if info.filename.lower().endswith((".cpp", ".cc", ".cxx")):
-                    file_dict[info.filename] = zf.read(info.filename).decode("utf-8", errors="replace")
+                if not info.filename.lower().endswith((".cpp", ".cc", ".cxx")):
+                    continue
+
+                if len(file_dict) >= MAX_FILES_PER_SCAN:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"ZIP archive exceeds maximum limit of {MAX_FILES_PER_SCAN} C++ files."
+                    )
+
+                # Read bounded stream directly so spoofed ZIP headers can't trigger a zip bomb
+                with zf.open(info) as member_file:
+                    raw_bytes = member_file.read(MAX_SINGLE_FILE_BYTES + 1)
+
+                if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
+                    continue  # Skip unusually massive generated source files
+
+                total_uncompressed += len(raw_bytes)
+                if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Uncompressed ZIP contents exceed the 100 MB safety limit."
+                    )
+
+                file_dict[info.filename] = raw_bytes.decode("utf-8", errors="replace")
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="Corrupted or invalid ZIP archive.")
 
@@ -256,9 +363,10 @@ def get_active_job():
 
 @app.get("/jobs/{job_id}")
 def get_job_status(job_id: str):
-    if job_id not in JOBS:
-        raise HTTPException(status_code=404, detail="Job not found.")
-    return JOBS[job_id]
+    with JOB_LOCK:
+        if job_id not in JOBS:
+            raise HTTPException(status_code=404, detail="Job not found or expired.")
+        return JOBS[job_id]
 
 
 # --- Scan History Endpoints (Protected) ---

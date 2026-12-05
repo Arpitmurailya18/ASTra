@@ -137,7 +137,8 @@ def compare_universal_fingerprints(fp1, fp2, ignored_hashes=None):
 # --- DSU (Union-Find) Transitive Clustering ---
 def build_plagiarism_clusters(suspicious_pairs):
     """
-    Groups transitive matches (A-B and B-C -> {A, B, C}) using Disjoint Set Union.
+    Groups transitive matches (A-B and B-C -> {A, B, C}) using Disjoint Set Union,
+    and computes graph density to distinguish tight copy rings from loose chains.
     """
     parent = {}
 
@@ -173,15 +174,20 @@ def build_plagiarism_clusters(suspicious_pairs):
     for root, members in members_by_root.items():
         c_pairs = sorted(pairs_by_root[root], key=lambda x: x["similarity_score"], reverse=True)
         scores = [p["similarity_score"] for p in c_pairs]
+        k = len(members)
+        max_possible_edges = k * (k - 1) // 2
+        density = round((len(c_pairs) / max_possible_edges) * 100, 1) if max_possible_edges > 0 else 100.0
+
         clusters.append({
             "members": sorted(members),
-            "size": len(members),
+            "size": k,
             "max_similarity": max(scores),
             "avg_similarity": round(sum(scores) / len(scores), 2),
+            "density": density,
+            "is_loose_chain": k >= 4 and density < 35.0,
             "pairs": c_pairs
         })
 
-    # Largest rings first, then highest similarity
     clusters.sort(key=lambda c: (c["size"], c["max_similarity"]), reverse=True)
     for idx, c in enumerate(clusters, start=1):
         c["cluster_id"] = idx
