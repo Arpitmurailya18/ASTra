@@ -1,13 +1,23 @@
 import gc
+import os
 import time
 import hashlib
+import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import tree_sitter_cpp as tscpp
 from tree_sitter import Language, Parser
 
 CPP_LANGUAGE = Language(tscpp.language())
-parser = Parser()
-parser.language = CPP_LANGUAGE
+AST_PARSE_WORKERS = max(1, int(os.getenv("AST_PARSE_WORKERS", "1")))
+_thread_local = threading.local()
+
+def get_thread_parser():
+    if not hasattr(_thread_local, "parser"):
+        p = Parser()
+        p.language = CPP_LANGUAGE
+        _thread_local.parser = p
+    return _thread_local.parser
 
 IGNORED_NODES = {"comment", "type_qualifier", "storage_class_specifier"}
 MIN_SUBTREE_SIZE = 3
@@ -28,7 +38,7 @@ NODE_NORMALIZATION = {
 
 def get_ast_from_string(code_string):
     code_bytes = bytes(code_string, "utf8")
-    tree = parser.parse(code_bytes)
+    tree = get_thread_parser().parse(code_bytes)
     return tree.root_node
 
 
@@ -244,11 +254,23 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
 
     # Stage 1: Parse ASTs (5% - 35%)
     fingerprints = {}
-    for idx, name in enumerate(filenames):
-        fingerprints[name] = analyze_code(file_dict[name])
-        if idx % 20 == 0 or idx == n - 1:
-            pct = 5 + int(((idx + 1) / n) * 30)
-            report(pct, f"Parsing C++ ASTs ({idx + 1}/{n} files)...")
+    if AST_PARSE_WORKERS == 1 or n < 50:
+        for idx, name in enumerate(filenames):
+            fingerprints[name] = analyze_code(file_dict[name])
+            if idx % 20 == 0 or idx == n - 1:
+                pct = 5 + int(((idx + 1) / n) * 30)
+                report(pct, f"Parsing C++ ASTs ({idx + 1}/{n} files)...")
+    else:
+        with ThreadPoolExecutor(max_workers=AST_PARSE_WORKERS) as pool:
+            futures = {pool.submit(analyze_code, file_dict[name]): name for name in filenames}
+            done = 0
+            for fut in as_completed(futures):
+                name = futures[fut]
+                fingerprints[name] = fut.result()
+                done += 1
+                if done % 20 == 0 or done == n:
+                    pct = 5 + int((done / n) * 30)
+                    report(pct, f"Parsing C++ ASTs ({done}/{n} files, {AST_PARSE_WORKERS} threads)...")
 
     # Stage 2: Boilerplate Filter & Inverted Index (35% - 65%)
     report(38, "Filtering common competitive programming boilerplate...")

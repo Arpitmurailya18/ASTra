@@ -4,6 +4,7 @@ import Editor from '@monaco-editor/react';
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
 function App() {
+  const [serverStatus, setServerStatus] = useState('waking'); // 'waking' | 'ready' | 'offline'
   const [code1, setCode1] = useState('// Click a flagged pair below to review their code here.\n');
   const [code2, setCode2] = useState('// Click a flagged pair below to review their code here.\n');
   const [singleResult, setSingleResult] = useState(null);
@@ -76,6 +77,36 @@ function App() {
       }
     };
     checkActiveJob();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let attempts = 0;
+
+    const pingHealth = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/health`);
+        if (!cancelled && res.ok) {
+          setServerStatus('ready');
+          return;
+        }
+      } catch (err) {
+        // Backend likely still cold-starting on Render
+      }
+
+      attempts += 1;
+      if (!cancelled) {
+        if (attempts < 12) {
+          setServerStatus('waking');
+          setTimeout(pingHealth, 4000);
+        } else {
+          setServerStatus('offline');
+        }
+      }
+    };
+
+    pingHealth();
+    return () => { cancelled = true; };
   }, []);
 
   // --- Poll Job Progress Every 500ms ---
@@ -449,6 +480,19 @@ function App() {
       {/* Top Navigation & Auth Bar */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', borderBottom: '1px solid #333', paddingBottom: '12px' }}>
         <h1 style={{ margin: 0, fontSize: '24px' }}>ASTra — C++ AST Anti-Cheat Engine</h1>
+        <span style={{
+            fontSize: '12px',
+            padding: '3px 10px',
+            borderRadius: '12px',
+            fontWeight: 'bold',
+            backgroundColor: serverStatus === 'ready' ? '#1e3a29' : serverStatus === 'waking' ? '#4a3b00' : '#3b1d1d',
+            color: serverStatus === 'ready' ? '#89d185' : serverStatus === 'waking' ? '#ffcc00' : '#f14c4c',
+            border: `1px solid ${serverStatus === 'ready' ? '#2e6b46' : serverStatus === 'waking' ? '#cca700' : '#f14c4c'}`
+          }}>
+            {serverStatus === 'ready' && '● Engine Ready'}
+            {serverStatus === 'waking' && '⏳ Waking up server...'}
+            {serverStatus === 'offline' && '● Engine Offline'}
+        </span>
         <div>
           {token ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -625,7 +669,7 @@ function App() {
             </p>
           </div>
         )}
-        
+
         {jobError && (
             <div style={{ maxWidth: '520px', margin: '15px auto 0', backgroundColor: '#3b1d1d', color: '#f14c4c', padding: '12px 16px', borderRadius: '6px', border: '1px solid #f14c4c', fontSize: '14px' }}>
               {jobError}
