@@ -287,14 +287,17 @@ def start_background_scan(
         job_id = str(uuid.uuid4())
         ACTIVE_JOB_ID = job_id
         JOBS[job_id] = {
-            "job_id": job_id,
-            "status": "running",
-            "progress": 0,
-            "message": "Starting scan...",
-            "scan_name": scan_name,
-            "result": None,
-            "error": None,
-            "finished_at": None,
+          "job_id": job_id,
+          "status": "running",
+          "progress": 0,
+          "message": "Starting scan...",
+          "scan_name": scan_name,
+          "threshold": threshold,
+          "saved_to_history": user_id is not None,
+          "claimed_by": [user_id] if user_id is not None else [],
+          "result": None,
+          "error": None,
+          "finished_at": None,
         }
 
     worker = threading.Thread(
@@ -418,6 +421,39 @@ def get_history(
         }
         for s in scans
     ]
+    
+@app.post("/history/claim/{job_id}")
+def claim_guest_scan(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["status"] != "completed" or job["result"] is None:
+            raise HTTPException(status_code=404, detail="Completed scan job not found or expired.")
+        if current_user.id in job.get("claimed_by", []):
+            return {"saved": True, "already_saved": True}
+
+        scan_name = job["scan_name"]
+        threshold = job.get("threshold", 80.0)
+        result = job["result"]
+        job.setdefault("claimed_by", []).append(current_user.id)
+        job["saved_to_history"] = True
+
+    record = ScanHistory(
+        user_id=current_user.id,
+        scan_name=scan_name,
+        threshold=threshold,
+        total_comparisons=result["total_comparisons_made"],
+        flagged_count=len(result["suspicious_pairs"]),
+        boilerplate_ignored=result["boilerplate_subtrees_ignored"],
+        results_json=json.dumps(result),
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    return {"saved": True, "id": record.id}
 
 
 @app.get("/history/{scan_id}")

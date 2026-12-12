@@ -1,24 +1,38 @@
 import { useState, useRef, useEffect } from 'react';
 import Editor from '@monaco-editor/react';
+import { DEMO_PAIR, DEMO_CONTEST_FILES } from './demoData';
+import './App.css';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
 function App() {
+  // --- Navigation & Guide State ---
+  const [activeTab, setActiveTab] = useState('scanner'); // 'scanner' | 'inspector' | 'history'
+  const [showGuide, setShowGuide] = useState(true);
   const [serverStatus, setServerStatus] = useState('waking'); // 'waking' | 'ready' | 'offline'
-  const [code1, setCode1] = useState('// Click a flagged pair below to review their code here.\n');
-  const [code2, setCode2] = useState('// Click a flagged pair below to review their code here.\n');
-  const [singleResult, setSingleResult] = useState(null);
 
+  // --- Side-by-Side Inspector State ---
+  const [label1, setLabel1] = useState(DEMO_PAIR.name1);
+  const [label2, setLabel2] = useState(DEMO_PAIR.name2);
+  const [code1, setCode1] = useState(DEMO_PAIR.code1);
+  const [code2, setCode2] = useState(DEMO_PAIR.code2);
+  const [singleResult, setSingleResult] = useState(null);
+  const [highlights, setHighlights] = useState({ b1: [], b2: [] });
+  const [isComparingPair, setIsComparingPair] = useState(false);
+
+  // --- Batch / ZIP Scanner State ---
   const [batchResults, setBatchResults] = useState(null);
+  const [unclaimedJobId, setUnclaimedJobId] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [jobProgress, setJobProgress] = useState(0);
   const [jobMessage, setJobMessage] = useState('');
   const [jobError, setJobError] = useState('');
   const [fileCache, setFileCache] = useState({});
   const [threshold, setThreshold] = useState(80);
+  const [isDragging, setIsDragging] = useState(false);
 
   // --- Cluster UI State ---
-  const [viewMode, setViewMode] = useState('clusters'); // 'clusters' | 'pairs'
+  const [viewMode, setViewMode] = useState('clusters');
   const [expandedClusters, setExpandedClusters] = useState({});
 
   // --- Auth & History State ---
@@ -37,17 +51,51 @@ function App() {
   const decorations2Ref = useRef(null);
   const pollIntervalRef = useRef(null);
 
+  // --- Apply Monaco Highlights Safely Across Tab Switches ---
+  const syncDecorations = (b1, b2) => {
+    if (editor1Ref.current && decorations1Ref.current) {
+      decorations1Ref.current.set(
+        (b1 || []).map(b => ({
+          range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
+          options: {
+            isWholeLine: true,
+            className: 'moss-highlight',
+            overviewRuler: { color: '#f43f5e', position: 1 }
+          }
+        }))
+      );
+    }
+    if (editor2Ref.current && decorations2Ref.current) {
+      decorations2Ref.current.set(
+        (b2 || []).map(b => ({
+          range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
+          options: {
+            isWholeLine: true,
+            className: 'moss-highlight',
+            overviewRuler: { color: '#f43f5e', position: 1 }
+          }
+        }))
+      );
+    }
+  };
+
+  useEffect(() => {
+    syncDecorations(highlights.b1, highlights.b2);
+  }, [highlights, activeTab]);
+
   const handleEditor1Mount = (editor) => {
     editor1Ref.current = editor;
     decorations1Ref.current = editor.createDecorationsCollection([]);
+    syncDecorations(highlights.b1, highlights.b2);
   };
 
   const handleEditor2Mount = (editor) => {
     editor2Ref.current = editor;
     decorations2Ref.current = editor.createDecorationsCollection([]);
+    syncDecorations(highlights.b1, highlights.b2);
   };
 
-  // --- Cleanup Polling on Unmount ---
+  // --- Polling Lifecycle ---
   const stopPolling = () => {
     if (pollIntervalRef.current) {
       clearTimeout(pollIntervalRef.current);
@@ -55,11 +103,39 @@ function App() {
     }
   };
 
+  useEffect(() => () => stopPolling(), []);
+
+  // --- Health Wake-Up Check ---
   useEffect(() => {
-    return () => stopPolling();
+    let cancelled = false;
+    let attempts = 0;
+
+    const pingHealth = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/health`);
+        if (!cancelled && res.ok) {
+          setServerStatus('ready');
+          return;
+        }
+      } catch (err) {
+        // Cold start in progress
+      }
+      attempts += 1;
+      if (!cancelled) {
+        if (attempts < 12) {
+          setServerStatus('waking');
+          setTimeout(pingHealth, 4000);
+        } else {
+          setServerStatus('offline');
+        }
+      }
+    };
+
+    pingHealth();
+    return () => { cancelled = true; };
   }, []);
 
-  // --- Check for an Active Background Job on Page Load ---
+  // --- Resume Active Job on Reload ---
   useEffect(() => {
     const checkActiveJob = async () => {
       try {
@@ -79,37 +155,19 @@ function App() {
     checkActiveJob();
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    let attempts = 0;
+  const claimGuestScan = async (jobId, activeToken) => {
+    if (!jobId || !activeToken) return;
+    try {
+      await fetch(`${API_BASE}/history/claim/${jobId}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeToken}` }
+      });
+      setUnclaimedJobId(null);
+    } catch (err) {
+      console.error('Failed to save guest scan to history:', err);
+    }
+  };
 
-    const pingHealth = async () => {
-      try {
-        const res = await fetch(`${API_BASE}/health`);
-        if (!cancelled && res.ok) {
-          setServerStatus('ready');
-          return;
-        }
-      } catch (err) {
-        // Backend likely still cold-starting on Render
-      }
-
-      attempts += 1;
-      if (!cancelled) {
-        if (attempts < 12) {
-          setServerStatus('waking');
-          setTimeout(pingHealth, 4000);
-        } else {
-          setServerStatus('offline');
-        }
-      }
-    };
-
-    pingHealth();
-    return () => { cancelled = true; };
-  }, []);
-
-  // --- Poll Job Progress Every 500ms ---
   const startPollingJob = (jobId) => {
     stopPolling();
     setJobError('');
@@ -138,8 +196,15 @@ function App() {
           setFileCache(data.result.files_content || {});
           setExpandedClusters({ 1: true });
           setViewMode(data.result.clusters && data.result.clusters.length > 0 ? 'clusters' : 'pairs');
-          if (localStorage.getItem('token')) {
-            fetchHistory(localStorage.getItem('token'));
+
+          const activeToken = localStorage.getItem('token');
+          if (activeToken) {
+            if (!data.saved_to_history) {
+              await claimGuestScan(jobId, activeToken);
+            }
+            fetchHistory(activeToken);
+          } else {
+            setUnclaimedJobId(jobId);
           }
           return;
         }
@@ -168,7 +233,7 @@ function App() {
     pollOnce();
   };
 
-  // --- Fetch Saved Scan History ---
+  // --- History ---
   const fetchHistory = async (activeToken = token) => {
     if (!activeToken) {
       setHistory([]);
@@ -183,8 +248,7 @@ function App() {
         return;
       }
       if (res.ok) {
-        const data = await res.json();
-        setHistory(data);
+        setHistory(await res.json());
       }
     } catch (err) {
       console.error('Failed to fetch history:', err);
@@ -216,6 +280,11 @@ function App() {
 
       localStorage.setItem('token', data.access_token);
       localStorage.setItem('userEmail', data.email);
+
+      if (unclaimedJobId) {
+        await claimGuestScan(unclaimedJobId, data.access_token);
+      }
+
       setToken(data.access_token);
       setUserEmail(data.email);
       setShowAuthModal(false);
@@ -227,14 +296,34 @@ function App() {
   };
 
   const handleLogout = () => {
+    stopPolling();
     localStorage.removeItem('token');
     localStorage.removeItem('userEmail');
     setToken('');
     setUserEmail('');
     setHistory([]);
+
+    // Wipe active scan results and cached student source code
+    setBatchResults(null);
+    setFileCache({});
+    setExpandedClusters({});
+    setUnclaimedJobId(null);
+    setJobError('');
+    setJobProgress(0);
+    setJobMessage('');
+    setIsProcessing(false);
+
+    // Reset Side-by-Side Inspector so no private student code remains in Monaco
+    setLabel1(DEMO_PAIR.name1);
+    setLabel2(DEMO_PAIR.name2);
+    setCode1(DEMO_PAIR.code1);
+    setCode2(DEMO_PAIR.code2);
+    setSingleResult(null);
+    setHighlights({ b1: [], b2: [] });
+
+    if (activeTab === 'history') setActiveTab('scanner');
   };
 
-  // --- History Load / Delete Handlers ---
   const handleLoadHistoryScan = async (scanId, savedThreshold) => {
     if (isProcessing) return;
     try {
@@ -242,18 +331,20 @@ function App() {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (!res.ok) {
-        alert('Failed to load saved scan.');
+        setJobError('Failed to load saved scan.');
         return;
       }
       const data = await res.json();
       setThreshold(savedThreshold);
       setFileCache(data.files_content || {});
       setBatchResults(data);
+      setUnclaimedJobId(null);
       setExpandedClusters({ 1: true });
       setViewMode(data.clusters && data.clusters.length > 0 ? 'clusters' : 'pairs');
-      applyHighlights([], []);
+      setHighlights({ b1: [], b2: [] });
+      setActiveTab('scanner');
     } catch (err) {
-      alert('Error loading scan from history.');
+      setJobError('Error loading scan from history.');
     }
   };
 
@@ -268,77 +359,49 @@ function App() {
         setHistory(prev => prev.filter(item => item.id !== scanId));
       }
     } catch (err) {
-      alert('Failed to delete scan.');
+      setJobError('Failed to delete scan.');
     }
   };
 
-  // --- Monaco Highlighting ---
-  const applyHighlights = (blocks1, blocks2) => {
-    if (editor1Ref.current && decorations1Ref.current) {
-      const decs1 = (blocks1 || []).map(b => ({
-        range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
-        options: {
-          isWholeLine: true,
-          className: 'moss-highlight',
-          overviewRuler: { color: '#f14c4c', position: 1 }
-        }
-      }));
-      decorations1Ref.current.set(decs1);
-    }
-
-    if (editor2Ref.current && decorations2Ref.current) {
-      const decs2 = (blocks2 || []).map(b => ({
-        range: { startLineNumber: b.start, startColumn: 1, endLineNumber: b.end, endColumn: 1 },
-        options: {
-          isWholeLine: true,
-          className: 'moss-highlight',
-          overviewRuler: { color: '#f14c4c', position: 1 }
-        }
-      }));
-      decorations2Ref.current.set(decs2);
-    }
-  };
-
-  const handleSingleCompare = async () => {
+  // --- Single Pair Compare & Demo ---
+  const runSingleCompare = async (src1 = code1, src2 = code2) => {
     if (isProcessing) return;
+    setIsComparingPair(true);
     try {
       const response = await fetch(`${API_BASE}/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source_code_1: code1, source_code_2: code2 })
+        body: JSON.stringify({ source_code_1: src1, source_code_2: src2 })
       });
       const data = await response.json();
       setSingleResult(data);
-      applyHighlights(data.shared_blocks_1, data.shared_blocks_2);
+      setHighlights({ b1: data.shared_blocks_1, b2: data.shared_blocks_2 });
     } catch (error) {
-      alert('Failed to connect to backend!');
+      setJobError('Failed to connect to backend for pair comparison.');
+    } finally {
+      setIsComparingPair(false);
     }
   };
 
-  const handleBatchUpload = async (event) => {
+  const handleLoadDemoPair = () => {
+    setLabel1(DEMO_PAIR.name1);
+    setLabel2(DEMO_PAIR.name2);
+    setCode1(DEMO_PAIR.code1);
+    setCode2(DEMO_PAIR.code2);
+    setActiveTab('inspector');
+    runSingleCompare(DEMO_PAIR.code1, DEMO_PAIR.code2);
+  };
+
+  // --- Batch, ZIP & Demo Contest Submissions ---
+  const submitBatchPayload = async (parsedFiles, customThreshold = threshold, label = 'Starting scan...') => {
     if (isProcessing) return;
-    const files = Array.from(event.target.files);
-    if (files.length < 2) {
-      alert('Please select at least 2 files.');
-      event.target.value = null;
-      return;
-    }
-
     setIsProcessing(true);
+    setJobError('');
     setJobProgress(0);
-    setJobMessage('Reading selected .cpp files...');
+    setJobMessage(label);
     setBatchResults(null);
-    applyHighlights([], []);
-
-    const fileReadPromises = files.map(file => {
-      return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve({ filename: file.name, source_code: e.target.result });
-        reader.readAsText(file);
-      });
-    });
-
-    const parsedFiles = await Promise.all(fileReadPromises);
+    setUnclaimedJobId(null);
+    setHighlights({ b1: [], b2: [] });
 
     try {
       const headers = { 'Content-Type': 'application/json' };
@@ -347,35 +410,53 @@ function App() {
       const response = await fetch(`${API_BASE}/compare-batch`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ files: parsedFiles, threshold: Number(threshold) })
+        body: JSON.stringify({ files: parsedFiles, threshold: Number(customThreshold) })
       });
 
       const data = await response.json();
       if (!response.ok) {
-        alert(data.detail || 'Batch processing failed!');
+        setJobError(data.detail || 'Batch processing failed.');
         setIsProcessing(false);
         return;
       }
-
       startPollingJob(data.job_id);
     } catch (error) {
-      alert('Batch processing failed!');
+      setJobError('Batch processing failed. Check if the backend is awake.');
       setIsProcessing(false);
-    } finally {
-      event.target.value = null;
     }
   };
 
-  const handleZipUpload = async (event) => {
-    if (isProcessing) return;
-    const file = event.target.files[0];
-    if (!file) return;
+  const handleRunDemoContest = () => {
+    setThreshold(75);
+    setActiveTab('scanner');
+    submitBatchPayload(DEMO_CONTEST_FILES, 75, 'Running 6-file sample C++ contest...');
+  };
 
+  const processBatchFiles = async (fileList) => {
+    const files = Array.from(fileList).filter(f => /\.(cpp|cc|cxx)$/i.test(f.name));
+    if (files.length < 2) {
+      setJobError('Please select at least 2 C++ (.cpp) files.');
+      return;
+    }
+    const parsedFiles = await Promise.all(
+      files.map(file => new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (e) => resolve({ filename: file.name, source_code: e.target.result });
+        reader.readAsText(file);
+      }))
+    );
+    submitBatchPayload(parsedFiles, threshold, `Uploading ${parsedFiles.length} C++ files...`);
+  };
+
+  const processZipFile = async (file) => {
+    if (isProcessing || !file) return;
     setIsProcessing(true);
+    setJobError('');
     setJobProgress(0);
     setJobMessage(`Uploading ${file.name}...`);
     setBatchResults(null);
-    applyHighlights([], []);
+    setUnclaimedJobId(null);
+    setHighlights({ b1: [], b2: [] });
 
     const formData = new FormData();
     formData.append('file', file);
@@ -390,37 +471,51 @@ function App() {
         headers,
         body: formData
       });
-
       const data = await response.json();
       if (!response.ok) {
-        alert(data.detail || 'ZIP processing failed!');
+        setJobError(data.detail || 'ZIP processing failed.');
         setIsProcessing(false);
         return;
       }
-
       startPollingJob(data.job_id);
     } catch (error) {
-      alert('Failed to upload ZIP to backend!');
+      setJobError('Failed to upload ZIP to backend.');
       setIsProcessing(false);
-    } finally {
-      event.target.value = null;
     }
   };
 
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (isProcessing) return;
+
+    const dropped = Array.from(e.dataTransfer.files || []);
+    if (dropped.length === 1 && dropped[0].name.toLowerCase().endsWith('.zip')) {
+      processZipFile(dropped[0]);
+    } else if (dropped.length >= 2) {
+      processBatchFiles(dropped);
+    } else {
+      setJobError('Drop either 1 contest .zip archive or at least 2 .cpp files.');
+    }
+  };
+
+  // --- Load Flagged Pair into Side-by-Side Inspector ---
   const loadPairIntoEditors = async (pair) => {
     const src1 = fileCache[pair.student_1] || '// Code not found';
     const src2 = fileCache[pair.student_2] || '// Code not found';
+    setLabel1(pair.student_1);
+    setLabel2(pair.student_2);
     setCode1(src1);
     setCode2(src2);
-    applyHighlights([], []);
+    setSingleResult({ similarity_score: pair.similarity_score });
+    setHighlights({ b1: [], b2: [] });
+    setActiveTab('inspector');
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
-    // Backwards-compatible with older saved scans that already have highlights
     if (pair.shared_blocks_1 && pair.shared_blocks_2) {
-      applyHighlights(pair.shared_blocks_1, pair.shared_blocks_2);
+      setHighlights({ b1: pair.shared_blocks_1, b2: pair.shared_blocks_2 });
       return;
     }
-
     if (!fileCache[pair.student_1] || !fileCache[pair.student_2]) return;
 
     try {
@@ -431,7 +526,7 @@ function App() {
       });
       if (response.ok) {
         const data = await response.json();
-        applyHighlights(data.shared_blocks_1, data.shared_blocks_2);
+        setHighlights({ b1: data.shared_blocks_1, b2: data.shared_blocks_2 });
       }
     } catch (err) {
       console.error('Failed to fetch on-demand highlights:', err);
@@ -444,8 +539,6 @@ function App() {
 
   const downloadCSV = () => {
     if (!batchResults || batchResults.suspicious_pairs.length === 0) return;
-
-    // Map each student to their cluster ID if clusters exist
     const studentToCluster = {};
     (batchResults.clusters || []).forEach(c => {
       c.members.forEach(m => { studentToCluster[m] = c.cluster_id; });
@@ -461,425 +554,559 @@ function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', 'anti_cheat_report.csv');
+    link.setAttribute('download', 'astra_plagiarism_report.csv');
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
   const hasClusters = batchResults?.clusters && batchResults.clusters.length > 0;
+  const prunedPct = batchResults && batchResults.total_comparisons_made > 0 && batchResults.candidates_verified !== undefined
+    ? (((batchResults.total_comparisons_made - batchResults.candidates_verified) / batchResults.total_comparisons_made) * 100).toFixed(2)
+    : null;
 
   return (
-    <div style={{ padding: '20px', fontFamily: 'sans-serif', backgroundColor: '#1e1e1e', color: '#d4d4d4', minHeight: '100vh' }}>
-      <style>{`
-        .moss-highlight {
-          background-color: rgba(241, 76, 76, 0.3) !important;
-        }
-      `}</style>
+    <div className="app-shell">
+      {/* Top Navbar */}
+      <header className="navbar">
+        <div className="brand-group">
+          <div className="brand-logo">
+            <div className="brand-icon">
+              <img src="/astra-logo.svg" alt="ASTra Logo" />
+            </div>
+            <div>
+              <h1 className="brand-title">ASTra</h1>
+              <span className="brand-subtitle">C++ AST Anti-Cheat Engine</span>
+            </div>
+          </div>
 
-      {/* Top Navigation & Auth Bar */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', borderBottom: '1px solid #333', paddingBottom: '12px' }}>
-        <h1 style={{ margin: 0, fontSize: '24px' }}>ASTra — C++ AST Anti-Cheat Engine</h1>
-        <span style={{
-            fontSize: '12px',
-            padding: '3px 10px',
-            borderRadius: '12px',
-            fontWeight: 'bold',
-            backgroundColor: serverStatus === 'ready' ? '#1e3a29' : serverStatus === 'waking' ? '#4a3b00' : '#3b1d1d',
-            color: serverStatus === 'ready' ? '#89d185' : serverStatus === 'waking' ? '#ffcc00' : '#f14c4c',
-            border: `1px solid ${serverStatus === 'ready' ? '#2e6b46' : serverStatus === 'waking' ? '#cca700' : '#f14c4c'}`
-          }}>
+          <span className={`status-pill ${serverStatus}`}>
             {serverStatus === 'ready' && '● Engine Ready'}
-            {serverStatus === 'waking' && '⏳ Waking up server...'}
+            {serverStatus === 'waking' && '⏳ Waking Server...'}
             {serverStatus === 'offline' && '● Engine Offline'}
-        </span>
-        <div>
+          </span>
+        </div>
+
+        <div className="nav-actions">
+          <button
+            className="btn btn-ghost"
+            onClick={() => setShowGuide(prev => !prev)}>
+            {showGuide ? 'Hide Guide' : 'How to Use'}
+          </button>
+
           {token ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span style={{ fontSize: '14px', color: '#89d185' }}>● {userEmail}</span>
-              <button
-                onClick={handleLogout}
-                disabled={isProcessing}
-                style={{ padding: '6px 14px', cursor: isProcessing ? 'not-allowed' : 'pointer', opacity: isProcessing ? 0.5 : 1, backgroundColor: '#3a3d41', color: 'white', border: '1px solid #555', borderRadius: '4px' }}>
+            <>
+              <span style={{ fontSize: '13px', color: '#94a3b8' }}>{userEmail}</span>
+              <button className="btn btn-secondary" onClick={handleLogout} disabled={isProcessing}>
                 Logout
               </button>
-            </div>
+            </>
           ) : (
-            <div style={{ display: 'flex', gap: '10px' }}>
+            <>
               <button
-                onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); }}
-                style={{ padding: '6px 14px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+                className="btn btn-ghost"
+                onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); }}>
                 Login
               </button>
               <button
-                onClick={() => { setAuthMode('register'); setAuthError(''); setShowAuthModal(true); }}
-                style={{ padding: '6px 14px', cursor: 'pointer', backgroundColor: '#238636', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+                className="btn btn-primary"
+                onClick={() => { setAuthMode('register'); setAuthError(''); setShowAuthModal(true); }}>
                 Register
               </button>
-            </div>
+            </>
           )}
         </div>
-      </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="main-container">
+        {/* Collapsible Quick-Start Guide */}
+        {showGuide && (
+          <section className="guide-card">
+            <div className="guide-header">
+              <h2>How ASTra Detects C++ Plagiarism</h2>
+              <button className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => setShowGuide(false)}>
+                Dismiss ✕
+              </button>
+            </div>
+            <div className="guide-grid">
+              <div className="guide-step">
+                <span className="guide-step-num">Step 1 · Upload or Demo</span>
+                <h4>Drop a Contest .ZIP or Try a Sample</h4>
+                <p>Upload up to 3,000 C++ files in a <code>.zip</code>, or click <strong>Run 6-File Demo</strong> to test instantly without any files.</p>
+              </div>
+              <div className="guide-step">
+                <span className="guide-step-num">Step 2 · Structural AST Analysis</span>
+                <h4>Ignores Renames &amp; Templates</h4>
+                <p>Tree-sitter normalizes variable names, loops (<code>for</code>/<code>while</code>), and types (<code>int</code>/<code>ll</code>), and auto-strips common CP boilerplate.</p>
+              </div>
+              <div className="guide-step">
+                <span className="guide-step-num">Step 3 · Inspect Rings</span>
+                <h4>Audit Plagiarism Rings &amp; Highlights</h4>
+                <p>Connected matches group into DSU Rings with edge density scores. Click <strong>View Code</strong> on any link to see red AST highlights side-by-side.</p>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Workspace Navigation Tabs */}
+        <nav className="tabs-bar">
+          <button
+            className={`tab-btn ${activeTab === 'scanner' ? 'active' : ''}`}
+            onClick={() => setActiveTab('scanner')}>
+            Contest Scanner
+            {batchResults && <span className="tab-count">{batchResults.suspicious_pairs.length} flagged</span>}
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === 'inspector' ? 'active' : ''}`}
+            onClick={() => setActiveTab('inspector')}>
+            Side-by-Side Inspector
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === 'history' ? 'active' : ''}`}
+            onClick={() => setActiveTab('history')}>
+            Saved History
+            {token && <span className="tab-count">{history.length}</span>}
+          </button>
+        </nav>
+
+        {/* ================= TAB 1: CONTEST SCANNER ================= */}
+        {activeTab === 'scanner' && (
+          <div>
+            <div className="scanner-grid">
+              {/* Drag & Drop Upload Zone */}
+              <div
+                className={`dropzone ${isDragging ? 'dragging' : ''}`}
+                onDragOver={(e) => { e.preventDefault(); if (!isProcessing) setIsDragging(true); }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}>
+                <div className="dropzone-icon">📦</div>
+                <h3>Drop Contest Archive (.zip) or C++ Files</h3>
+                <p>
+                  Supports up to 3,000 <code>.cpp</code> submissions per scan with automatic inverted-index pruning and boilerplate filtering.
+                </p>
+
+                <div className="upload-actions">
+                  <label className="btn btn-primary" style={{ opacity: isProcessing ? 0.5 : 1, pointerEvents: isProcessing ? 'none' : 'auto' }}>
+                    Upload .ZIP Archive
+                    <input
+                      type="file"
+                      accept=".zip"
+                      disabled={isProcessing}
+                      onChange={(e) => { processZipFile(e.target.files[0]); e.target.value = null; }}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+
+                  <label className="btn btn-secondary" style={{ opacity: isProcessing ? 0.5 : 1, pointerEvents: isProcessing ? 'none' : 'auto' }}>
+                    Select Multiple .CPP
+                    <input
+                      type="file"
+                      multiple
+                      accept=".cpp,.cc,.cxx"
+                      disabled={isProcessing}
+                      onChange={(e) => { processBatchFiles(e.target.files); e.target.value = null; }}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Threshold & One-Click Demo Controls */}
+              <div className="controls-panel">
+                <div>
+                  <div className="slider-header">
+                    <span style={{ fontWeight: 600, fontSize: '14px' }}>Similarity Threshold</span>
+                    <span className="threshold-value">{threshold}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="50"
+                    max="100"
+                    disabled={isProcessing}
+                    value={threshold}
+                    onChange={(e) => setThreshold(Number(e.target.value))}
+                    className="range-input"
+                  />
+                  <div className="slider-labels">
+                    <span>50% (Strict)</span>
+                    <span>80% (Recommended)</span>
+                    <span>100% (Exact)</span>
+                  </div>
+                </div>
+
+                <div className="demo-box">
+                  <p>
+                    <strong>First time here?</strong> Run a pre-built 6-file contest containing a 3-student obfuscated ring, a 2-student BFS copy, and 1 original solution.
+                  </p>
+                  <button
+                    className="btn btn-demo"
+                    style={{ width: '100%' }}
+                    disabled={isProcessing}
+                    onClick={handleRunDemoContest}>
+                    ⚡ Run 6-File Sample Contest
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Progress Bar */}
+            {isProcessing && (
+              <div className="progress-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13.5px', fontWeight: 600 }}>
+                  <span style={{ color: '#38bdf8' }}>{jobMessage}</span>
+                  <span>{jobProgress}%</span>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${jobProgress}%` }} />
+                </div>
+                <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+                  Other scan actions are paused while the background engine runs. Safe to refresh—progress will auto-resume.
+                </div>
+              </div>
+            )}
+
+            {/* Inline Error Banner */}
+            {jobError && <div className="error-banner">{jobError}</div>}
+
+            {/* Results Dashboard */}
+            {batchResults && (
+              <div>
+                {/* KPI Summary Row */}
+                <div className="kpi-grid">
+                  <div className="kpi-card">
+                    <div className="kpi-label">Flagged Pairs</div>
+                    <div className="kpi-value" style={{ color: batchResults.suspicious_pairs.length > 0 ? '#f43f5e' : '#10b981' }}>
+                      {batchResults.suspicious_pairs.length}
+                    </div>
+                    <div className="kpi-sub">Threshold ≥ {threshold}%</div>
+                  </div>
+
+                  <div className="kpi-card">
+                    <div className="kpi-label">Plagiarism Rings</div>
+                    <div className="kpi-value" style={{ color: '#a5b4fc' }}>
+                      {batchResults.clusters ? batchResults.clusters.length : 0}
+                    </div>
+                    <div className="kpi-sub">
+                      {batchResults.bridge_pairs_cut ? `${batchResults.bridge_pairs_cut} weak bridges cut` : 'Density-verified DSU'}
+                    </div>
+                  </div>
+
+                  <div className="kpi-card">
+                    <div className="kpi-label">Search Space Pruned</div>
+                    <div className="kpi-value" style={{ color: '#10b981' }}>
+                      {prunedPct !== null ? `${prunedPct}%` : '—'}
+                    </div>
+                    <div className="kpi-sub">
+                      {batchResults.candidates_verified?.toLocaleString() ?? batchResults.total_comparisons_made.toLocaleString()} / {batchResults.total_comparisons_made.toLocaleString()} checked
+                    </div>
+                  </div>
+
+                  <div className="kpi-card">
+                    <div className="kpi-label">Boilerplate Stripped</div>
+                    <div className="kpi-value" style={{ color: '#38bdf8' }}>
+                      {batchResults.boilerplate_subtrees_ignored}
+                    </div>
+                    <div className="kpi-sub">Shared AST subtrees ignored</div>
+                  </div>
+                </div>
+
+                {/* Results Table / Rings Container */}
+                <div className="card">
+                  <div className="results-toolbar">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                      <h3 style={{ margin: 0, fontSize: '16px' }}>Detection Report</h3>
+                      {hasClusters && (
+                        <div className="segmented-control">
+                          <button
+                            className={`segmented-btn ${viewMode === 'clusters' ? 'active' : ''}`}
+                            onClick={() => setViewMode('clusters')}>
+                            🔗 Rings ({batchResults.clusters.length})
+                          </button>
+                          <button
+                            className={`segmented-btn ${viewMode === 'pairs' ? 'active' : ''}`}
+                            onClick={() => setViewMode('pairs')}>
+                            📋 All Pairs ({batchResults.suspicious_pairs.length})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {batchResults.suspicious_pairs.length > 0 && (
+                      <button className="btn btn-success" onClick={downloadCSV}>
+                        ⬇️ Export CSV
+                      </button>
+                    )}
+                  </div>
+
+                  {batchResults.suspicious_pairs.length === 0 ? (
+                    <div style={{ textAlign: 'center', padding: '32px 12px', color: '#10b981' }}>
+                      No suspicious pairs detected above {threshold}%.
+                    </div>
+                  ) : viewMode === 'clusters' && hasClusters ? (
+                    <div className="ring-list">
+                      {batchResults.clusters.map((cluster) => {
+                        const isOpen = !!expandedClusters[cluster.cluster_id];
+                        return (
+                          <div key={cluster.cluster_id} className="ring-card">
+                            <div className="ring-header" onClick={() => toggleCluster(cluster.cluster_id)}>
+                              <div className="ring-meta">
+                                <span style={{ fontWeight: 700, color: '#f43f5e' }}>
+                                  {isOpen ? '▼' : '▶'} Ring #{cluster.cluster_id}
+                                </span>
+                                <span className="badge badge-neutral">{cluster.size} students</span>
+                                <span style={{ fontSize: '13px', color: '#94a3b8' }}>
+                                  Max <strong style={{ color: '#f43f5e' }}>{cluster.max_similarity}%</strong> · Avg <strong>{cluster.avg_similarity}%</strong>
+                                  {cluster.density !== undefined && (
+                                    <> · Density <strong style={{ color: cluster.is_loose_chain ? '#f59e0b' : '#10b981' }}>{cluster.density}%</strong></>
+                                  )}
+                                </span>
+                                {cluster.is_loose_chain && (
+                                  <span className="badge badge-warn">⚠️ Possible Chain</span>
+                                )}
+                              </div>
+
+                              <div className="member-chips">
+                                {cluster.members.map(m => (
+                                  <span key={m} className="member-chip">{m}</span>
+                                ))}
+                              </div>
+                            </div>
+
+                            {isOpen && (
+                              <div className="ring-body">
+                                <table className="data-table">
+                                  <thead>
+                                    <tr>
+                                      <th>Student 1</th>
+                                      <th>Student 2</th>
+                                      <th>Similarity</th>
+                                      <th>Action</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {cluster.pairs.map((pair, idx) => (
+                                      <tr key={idx}>
+                                        <td className="mono-file">{pair.student_1}</td>
+                                        <td className="mono-file">{pair.student_2}</td>
+                                        <td style={{ color: '#f43f5e', fontWeight: 700 }}>{pair.similarity_score}%</td>
+                                        <td>
+                                          <button className="btn btn-primary" style={{ padding: '5px 11px', fontSize: '12.5px' }} onClick={() => loadPairIntoEditors(pair)}>
+                                            🔍 View Code
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Student 1</th>
+                            <th>Student 2</th>
+                            <th>Weighted Similarity</th>
+                            <th>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {batchResults.suspicious_pairs.map((pair, idx) => (
+                            <tr key={idx}>
+                              <td className="mono-file">{pair.student_1}</td>
+                              <td className="mono-file">{pair.student_2}</td>
+                              <td style={{ color: '#f43f5e', fontWeight: 700 }}>{pair.similarity_score}%</td>
+                              <td>
+                                <button className="btn btn-primary" style={{ padding: '5px 11px', fontSize: '12.5px' }} onClick={() => loadPairIntoEditors(pair)}>
+                                  🔍 View Code
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= TAB 2: SIDE-BY-SIDE INSPECTOR ================= */}
+        {activeTab === 'inspector' && (
+          <div>
+            <div className="inspector-toolbar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <button
+                  className="btn btn-primary"
+                  disabled={isProcessing || isComparingPair}
+                  onClick={() => runSingleCompare()}>
+                  {isComparingPair ? 'Comparing...' : '⚡ Compare Pair'}
+                </button>
+                <button
+                  className="btn btn-demo"
+                  disabled={isProcessing || isComparingPair}
+                  onClick={handleLoadDemoPair}>
+                  Load Obfuscated Demo Pair
+                </button>
+              </div>
+
+              {singleResult && (
+                <div className={`score-pill ${singleResult.similarity_score >= threshold ? 'high' : 'low'}`}>
+                  AST Similarity: {singleResult.similarity_score}%
+                </div>
+              )}
+            </div>
+
+            <div className="editors-grid">
+              <div className="editor-pane">
+                <div className="editor-pane-header">
+                  <span>{label1}</span>
+                  <span style={{ color: '#64748b', fontSize: '11.5px' }}>C++</span>
+                </div>
+                <Editor
+                  height="56vh"
+                  defaultLanguage="cpp"
+                  theme="vs-dark"
+                  value={code1}
+                  onChange={(val) => setCode1(val || '')}
+                  onMount={handleEditor1Mount}
+                  options={{ minimap: { enabled: false }, fontSize: 13.5, scrollBeyondLastLine: false }}
+                />
+              </div>
+
+              <div className="editor-pane">
+                <div className="editor-pane-header">
+                  <span>{label2}</span>
+                  <span style={{ color: '#64748b', fontSize: '11.5px' }}>C++</span>
+                </div>
+                <Editor
+                  height="56vh"
+                  defaultLanguage="cpp"
+                  theme="vs-dark"
+                  value={code2}
+                  onChange={(val) => setCode2(val || '')}
+                  onMount={handleEditor2Mount}
+                  options={{ minimap: { enabled: false }, fontSize: 13.5, scrollBeyondLastLine: false }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB 3: SAVED HISTORY ================= */}
+        {activeTab === 'history' && (
+          <div className="card">
+            {!token ? (
+              <div style={{ textAlign: 'center', padding: '36px 16px' }}>
+                <h3 style={{ marginTop: 0 }}>Sign in to Save &amp; Reload Past Scans</h3>
+                <p style={{ color: '#94a3b8', maxWidth: '420px', margin: '0 auto 18px', fontSize: '14px' }}>
+                  Logged-in scans are stored automatically in PostgreSQL so you can restore rings and inspect flagged code later without re-uploading.
+                </p>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); }}>
+                  Login or Create Account
+                </button>
+              </div>
+            ) : history.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '32px 16px', color: '#94a3b8' }}>
+                No saved scans yet. Run a contest scan or try the 6-file demo while logged in to save it here.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Scan Name</th>
+                      <th>Threshold</th>
+                      <th>Flagged Pairs</th>
+                      <th>Date</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.map((item) => (
+                      <tr key={item.id}>
+                        <td style={{ fontWeight: 600 }}>{item.scan_name}</td>
+                        <td>{item.threshold}%</td>
+                        <td style={{ color: item.flagged_count > 0 ? '#f43f5e' : '#10b981', fontWeight: 700 }}>
+                          {item.flagged_count}
+                        </td>
+                        <td style={{ color: '#94a3b8', fontSize: '13px' }}>
+                          {new Date(item.created_at).toLocaleString()}
+                        </td>
+                        <td style={{ display: 'flex', gap: '8px' }}>
+                          <button
+                            className="btn btn-primary"
+                            style={{ padding: '5px 11px', fontSize: '12.5px' }}
+                            disabled={isProcessing}
+                            onClick={() => handleLoadHistoryScan(item.id, item.threshold)}>
+                            Load
+                          </button>
+                          <button
+                            className="btn btn-danger-soft"
+                            style={{ padding: '5px 11px', fontSize: '12.5px' }}
+                            disabled={isProcessing}
+                            onClick={() => handleDeleteHistoryScan(item.id)}>
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </main>
 
       {/* Auth Modal */}
       {showAuthModal && (
-        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.7)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000 }}>
-          <div style={{ backgroundColor: '#252526', padding: '24px', borderRadius: '8px', border: '1px solid #444', width: '340px' }}>
-            <h2 style={{ marginTop: 0 }}>{authMode === 'login' ? 'Login' : 'Create Account'}</h2>
+        <div className="modal-backdrop" onClick={() => setShowAuthModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h2 style={{ margin: '0 0 6px', fontSize: '20px' }}>
+              {authMode === 'login' ? 'Welcome back' : 'Create an account'}
+            </h2>
+            <p style={{ margin: '0 0 18px', fontSize: '13px', color: '#94a3b8' }}>
+              {authMode === 'login' ? 'Sign in to access your saved contest scans.' : 'Save scan reports and reload plagiarism rings anytime.'}
+            </p>
             <form onSubmit={handleAuthSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <input
+                className="modal-input"
                 type="email"
-                placeholder="Email"
+                placeholder="Email address"
                 required
                 value={emailInput}
                 onChange={(e) => setEmailInput(e.target.value)}
-                style={{ padding: '10px', backgroundColor: '#1e1e1e', color: 'white', border: '1px solid #444', borderRadius: '4px' }}
               />
               <input
+                className="modal-input"
                 type="password"
-                placeholder="Password (min 6 chars)"
+                placeholder="Password (min 6 characters)"
                 required
                 value={passwordInput}
                 onChange={(e) => setPasswordInput(e.target.value)}
-                style={{ padding: '10px', backgroundColor: '#1e1e1e', color: 'white', border: '1px solid #444', borderRadius: '4px' }}
               />
-              {authError && <div style={{ color: '#f14c4c', fontSize: '13px' }}>{authError}</div>}
-              <button
-                type="submit"
-                style={{ padding: '10px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
+              {authError && <div className="error-banner" style={{ marginTop: 0 }}>{authError}</div>}
+              <button type="submit" className="btn btn-primary" style={{ padding: '10px', marginTop: '4px' }}>
                 {authMode === 'login' ? 'Sign In' : 'Sign Up'}
               </button>
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(false)}
-                style={{ padding: '8px', cursor: 'pointer', backgroundColor: 'transparent', color: '#aaa', border: '1px solid #444', borderRadius: '4px' }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setShowAuthModal(false)}>
                 Cancel
               </button>
             </form>
           </div>
-        </div>
-      )}
-
-      {/* Side-by-Side Monaco Editors */}
-      <div style={{ display: 'flex', gap: '20px', height: '40vh' }}>
-        <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
-          <Editor
-            height="100%"
-            defaultLanguage="cpp"
-            theme="vs-dark"
-            value={code1}
-            onChange={(val) => setCode1(val)}
-            onMount={handleEditor1Mount}
-          />
-        </div>
-        <div style={{ flex: 1, border: '1px solid #333', borderRadius: '4px', overflow: 'hidden' }}>
-          <Editor
-            height="100%"
-            defaultLanguage="cpp"
-            theme="vs-dark"
-            value={code2}
-            onChange={(val) => setCode2(val)}
-            onMount={handleEditor2Mount}
-          />
-        </div>
-      </div>
-
-      <div style={{ textAlign: 'center', margin: '20px 0' }}>
-        <button
-          onClick={handleSingleCompare}
-          disabled={isProcessing}
-          style={{ padding: '10px 20px', fontSize: '16px', cursor: isProcessing ? 'not-allowed' : 'pointer', opacity: isProcessing ? 0.5 : 1, backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '4px' }}>
-          Compare Pair
-        </button>
-      </div>
-
-      {singleResult && (
-        <div style={{ backgroundColor: '#252526', padding: '15px', borderRadius: '8px', border: '1px solid #333', textAlign: 'center', marginBottom: '40px' }}>
-          <h3 style={{ color: singleResult.similarity_score >= threshold ? '#f14c4c' : '#89d185', margin: 0 }}>
-            Pair Similarity: {singleResult.similarity_score}%
-          </h3>
-        </div>
-      )}
-
-      <hr style={{ borderColor: '#333', margin: '40px 0' }} />
-
-      {/* Batch & ZIP Upload Section */}
-      <div style={{ textAlign: 'center' }}>
-        <h2>Batch Contest Analysis</h2>
-
-        <div style={{ margin: '15px auto 25px', maxWidth: '400px', backgroundColor: '#252526', padding: '15px', borderRadius: '8px', border: '1px solid #333', opacity: isProcessing ? 0.6 : 1 }}>
-          <label style={{ display: 'block', marginBottom: '8px', fontWeight: 'bold' }}>
-            Flag Similarity Threshold: <span style={{ color: '#f14c4c' }}>{threshold}%</span>
-          </label>
-          <input
-            type="range"
-            min="50"
-            max="100"
-            disabled={isProcessing}
-            value={threshold}
-            onChange={(e) => setThreshold(e.target.value)}
-            style={{ width: '100%', cursor: isProcessing ? 'not-allowed' : 'pointer' }}
-          />
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#888', marginTop: '4px' }}>
-            <span>50% (Strict)</span>
-            <span>80% (Default)</span>
-            <span>100% (Exact)</span>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', justifyContent: 'center', gap: '15px', flexWrap: 'wrap' }}>
-          <label style={{
-            display: 'inline-block', padding: '12px 24px', fontSize: '16px',
-            cursor: isProcessing ? 'not-allowed' : 'pointer',
-            opacity: isProcessing ? 0.5 : 1,
-            backgroundColor: '#d16928', color: 'white', borderRadius: '4px', fontWeight: 'bold'
-          }}>
-            Select Multiple Files (.cpp)
-            <input type="file" multiple accept=".cpp" disabled={isProcessing} onChange={handleBatchUpload} style={{ display: 'none' }} />
-          </label>
-
-          <label style={{
-            display: 'inline-block', padding: '12px 24px', fontSize: '16px',
-            cursor: isProcessing ? 'not-allowed' : 'pointer',
-            opacity: isProcessing ? 0.5 : 1,
-            backgroundColor: '#6f42c1', color: 'white', borderRadius: '4px', fontWeight: 'bold'
-          }}>
-            📦 Upload Contest Archive (.zip)
-            <input type="file" accept=".zip" disabled={isProcessing} onChange={handleZipUpload} style={{ display: 'none' }} />
-          </label>
-        </div>
-
-        {/* Live Progress Bar & Lock Banner */}
-        {isProcessing && (
-          <div style={{ maxWidth: '520px', margin: '24px auto 0', backgroundColor: '#252526', padding: '18px', borderRadius: '8px', border: '1px solid #0e639c' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}>
-              <span style={{ color: '#4fc1ff', fontWeight: 'bold' }}>{jobMessage}</span>
-              <span style={{ fontWeight: 'bold' }}>{jobProgress}%</span>
-            </div>
-            <div style={{ width: '100%', height: '12px', backgroundColor: '#1e1e1e', borderRadius: '6px', overflow: 'hidden', border: '1px solid #333' }}>
-              <div style={{
-                width: `${jobProgress}%`,
-                height: '100%',
-                backgroundColor: '#0e639c',
-                transition: 'width 0.3s ease'
-              }} />
-            </div>
-            <p style={{ margin: '10px 0 0', fontSize: '12px', color: '#aaa' }}>
-              Other scan actions are paused until this analysis completes.
-            </p>
-          </div>
-        )}
-
-        {jobError && (
-            <div style={{ maxWidth: '520px', margin: '15px auto 0', backgroundColor: '#3b1d1d', color: '#f14c4c', padding: '12px 16px', borderRadius: '6px', border: '1px solid #f14c4c', fontSize: '14px' }}>
-              {jobError}
-            </div>
-        )}
-      </div>
-
-      {/* Active Batch Results Panel */}
-      {batchResults && (
-        <div style={{ backgroundColor: '#252526', padding: '20px', borderRadius: '8px', border: '1px solid #333', marginTop: '25px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px', flexWrap: 'wrap', gap: '12px' }}>
-            <div>
-              <h3 style={{ color: '#f14c4c', margin: 0 }}>
-                Found {batchResults.suspicious_pairs.length} Suspicious Pairs
-                {hasClusters && ` across ${batchResults.clusters.length} Plagiarism Rings`} (≥ {threshold}%)
-              </h3>
-              <p style={{ margin: '6px 0 0', fontSize: '13px', color: '#89d185' }}>
-                Possible pairs: {batchResults.total_comparisons_made.toLocaleString()}
-                {batchResults.candidates_verified !== undefined && (
-                  <> | Verified after pruning: <strong>{batchResults.candidates_verified.toLocaleString()}</strong></>
-                )}
-                {' '}| Boilerplate subtrees ignored: <strong>{batchResults.boilerplate_subtrees_ignored}</strong>
-              </p>
-            </div>
-
-            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-              {hasClusters && (
-                <div style={{ display: 'flex', border: '1px solid #444', borderRadius: '4px', overflow: 'hidden' }}>
-                  <button
-                    onClick={() => setViewMode('clusters')}
-                    style={{
-                      padding: '7px 12px', cursor: 'pointer', border: 'none', fontWeight: 'bold',
-                      backgroundColor: viewMode === 'clusters' ? '#0e639c' : '#1e1e1e', color: 'white'
-                    }}>
-                    🔗 Rings ({batchResults.clusters.length})
-                  </button>
-                  <button
-                    onClick={() => setViewMode('pairs')}
-                    style={{
-                      padding: '7px 12px', cursor: 'pointer', border: 'none', fontWeight: 'bold',
-                      backgroundColor: viewMode === 'pairs' ? '#0e639c' : '#1e1e1e', color: 'white'
-                    }}>
-                    📋 All Pairs ({batchResults.suspicious_pairs.length})
-                  </button>
-                </div>
-              )}
-
-              {batchResults.suspicious_pairs.length > 0 && (
-                <button
-                  onClick={downloadCSV}
-                  style={{ padding: '8px 16px', cursor: 'pointer', backgroundColor: '#238636', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold' }}>
-                  ⬇️ Download CSV
-                </button>
-              )}
-            </div>
-          </div>
-
-          {batchResults.suspicious_pairs.length === 0 ? (
-            <p style={{ textAlign: 'center', color: '#89d185' }}>No suspicious activity detected above {threshold}%.</p>
-          ) : viewMode === 'clusters' && hasClusters ? (
-            /* DSU Transitive Cluster Cards */
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              {batchResults.clusters.map((cluster) => {
-                const isOpen = !!expandedClusters[cluster.cluster_id];
-                return (
-                  <div key={cluster.cluster_id} style={{ backgroundColor: '#1e1e1e', border: '1px solid #3c3c3c', borderRadius: '6px', overflow: 'hidden' }}>
-                    <div
-                      onClick={() => toggleCluster(cluster.cluster_id)}
-                      style={{ padding: '14px 16px', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-                      <div>
-                        <span style={{ fontWeight: 'bold', color: '#f14c4c', marginRight: '10px' }}>
-                          {isOpen ? '▼' : '▶'} Ring #{cluster.cluster_id}
-                        </span>
-                        <span style={{ backgroundColor: '#3a3d41', padding: '3px 8px', borderRadius: '12px', fontSize: '12px', marginRight: '10px' }}>
-                          {cluster.size} students
-                        </span>
-                        <span style={{ fontSize: '13px', color: '#aaa' }}>
-                          {cluster.pairs.length} connection{cluster.pairs.length > 1 ? 's' : ''} | Max: <strong style={{ color: '#f14c4c' }}>{cluster.max_similarity}%</strong> | Avg: <strong>{cluster.avg_similarity}%</strong>
-                          {cluster.density !== undefined && (
-                            <> | Density: <strong style={{ color: cluster.is_loose_chain ? '#cca700' : '#89d185' }}>{cluster.density}%</strong></>
-                          )}
-                        </span>
-                        {cluster.is_loose_chain && (
-                          <span style={{ marginLeft: '10px', backgroundColor: '#5c4600', color: '#ffcc00', border: '1px solid #cca700', padding: '2px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 'bold' }}>
-                            ⚠️ Possible Chain
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                        {cluster.members.map(member => (
-                          <span key={member} style={{ backgroundColor: '#2d2d30', border: '1px solid #444', padding: '2px 8px', borderRadius: '4px', fontSize: '12px', color: '#9cdcfe' }}>
-                            {member}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-
-                    {isOpen && (
-                      <div style={{ borderTop: '1px solid #333', padding: '10px 16px', backgroundColor: '#252526' }}>
-                        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                          <thead>
-                            <tr style={{ borderBottom: '1px solid #444', textAlign: 'left', fontSize: '13px', color: '#aaa' }}>
-                              <th style={{ padding: '8px' }}>Student 1</th>
-                              <th style={{ padding: '8px' }}>Student 2</th>
-                              <th style={{ padding: '8px' }}>Similarity</th>
-                              <th style={{ padding: '8px' }}>Action</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {cluster.pairs.map((pair, idx) => (
-                              <tr key={idx} style={{ borderBottom: '1px solid #333' }}>
-                                <td style={{ padding: '8px' }}>{pair.student_1}</td>
-                                <td style={{ padding: '8px' }}>{pair.student_2}</td>
-                                <td style={{ padding: '8px', color: '#f14c4c', fontWeight: 'bold' }}>{pair.similarity_score}%</td>
-                                <td style={{ padding: '8px' }}>
-                                  <button
-                                    onClick={() => loadPairIntoEditors(pair)}
-                                    style={{ padding: '5px 10px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px', fontWeight: 'bold' }}>
-                                    🔍 View Code
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            /* Flat Flagged Pairs Table */
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ borderBottom: '1px solid #444', textAlign: 'left' }}>
-                  <th style={{ padding: '10px' }}>Student 1</th>
-                  <th style={{ padding: '10px' }}>Student 2</th>
-                  <th style={{ padding: '10px' }}>Weighted Similarity</th>
-                  <th style={{ padding: '10px' }}>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {batchResults.suspicious_pairs.map((pair, index) => (
-                  <tr key={index} style={{ borderBottom: '1px solid #333' }}>
-                    <td style={{ padding: '10px' }}>{pair.student_1}</td>
-                    <td style={{ padding: '10px' }}>{pair.student_2}</td>
-                    <td style={{ padding: '10px', color: '#f14c4c', fontWeight: 'bold' }}>{pair.similarity_score}%</td>
-                    <td style={{ padding: '10px' }}>
-                      <button
-                        onClick={() => loadPairIntoEditors(pair)}
-                        style={{ padding: '6px 12px', cursor: 'pointer', backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px', fontWeight: 'bold' }}>
-                        🔍 View Code
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      )}
-
-      {/* Saved Scan History Panel */}
-      {token && (
-        <div style={{ backgroundColor: '#252526', padding: '20px', borderRadius: '8px', border: '1px solid #333', marginTop: '30px' }}>
-          <h3 style={{ marginTop: 0 }}>Saved Scan History</h3>
-          {history.length === 0 ? (
-            <p style={{ color: '#888', marginBottom: 0 }}>No saved scans yet. Run a batch or ZIP scan while logged in to save it automatically.</p>
-          ) : (
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ borderBottom: '1px solid #444', textAlign: 'left' }}>
-                  <th style={{ padding: '10px' }}>Scan Name</th>
-                  <th style={{ padding: '10px' }}>Threshold</th>
-                  <th style={{ padding: '10px' }}>Flagged</th>
-                  <th style={{ padding: '10px' }}>Date</th>
-                  <th style={{ padding: '10px' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.map((item) => (
-                  <tr key={item.id} style={{ borderBottom: '1px solid #333' }}>
-                    <td style={{ padding: '10px' }}>{item.scan_name}</td>
-                    <td style={{ padding: '10px' }}>{item.threshold}%</td>
-                    <td style={{ padding: '10px', color: item.flagged_count > 0 ? '#f14c4c' : '#89d185', fontWeight: 'bold' }}>
-                      {item.flagged_count}
-                    </td>
-                    <td style={{ padding: '10px', fontSize: '13px', color: '#aaa' }}>
-                      {new Date(item.created_at).toLocaleString()}
-                    </td>
-                    <td style={{ padding: '10px', display: 'flex', gap: '8px' }}>
-                      <button
-                        disabled={isProcessing}
-                        onClick={() => handleLoadHistoryScan(item.id, item.threshold)}
-                        style={{ padding: '5px 10px', cursor: isProcessing ? 'not-allowed' : 'pointer', opacity: isProcessing ? 0.5 : 1, backgroundColor: '#0e639c', color: 'white', border: 'none', borderRadius: '3px' }}>
-                        Load
-                      </button>
-                      <button
-                        disabled={isProcessing}
-                        onClick={() => handleDeleteHistoryScan(item.id)}
-                        style={{ padding: '5px 10px', cursor: isProcessing ? 'not-allowed' : 'pointer', opacity: isProcessing ? 0.5 : 1, backgroundColor: '#a1260d', color: 'white', border: 'none', borderRadius: '3px' }}>
-                        Delete
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
         </div>
       )}
     </div>
