@@ -1,3 +1,5 @@
+import gc
+import time
 import hashlib
 from collections import defaultdict
 import tree_sitter_cpp as tscpp
@@ -93,7 +95,7 @@ def find_boilerplate_hashes(all_fingerprints, max_doc_freq=0.65):
     }
 
 
-def compare_universal_fingerprints(fp1, fp2, ignored_hashes=None):
+def compare_universal_fingerprints(fp1, fp2, ignored_hashes=None, include_highlights=True):
     if ignored_hashes is None:
         ignored_hashes = set()
 
@@ -116,7 +118,7 @@ def compare_universal_fingerprints(fp1, fp2, ignored_hashes=None):
         sub_diff += abs(val1 - val2) * weight
         sub_total += max(val1, val2) * weight
 
-        if val1 > 0 and val2 > 0 and sample["size"] >= MIN_HIGHLIGHT_SIZE:
+        if include_highlights and val1 > 0 and val2 > 0 and sample["size"] >= MIN_HIGHLIGHT_SIZE:
             for item in list1:
                 shared_blocks_1.append({"start": item["start"], "end": item["end"]})
             for item in list2:
@@ -134,13 +136,26 @@ def compare_universal_fingerprints(fp1, fp2, ignored_hashes=None):
     return round(final_score, 2), shared_blocks_1, shared_blocks_2
 
 
-# --- DSU (Union-Find) Transitive Clustering ---
-def build_plagiarism_clusters(suspicious_pairs):
+# --- DSU (Union-Find) ---
+def build_plagiarism_clusters(suspicious_pairs, min_merged_density=0.50, min_cross_density=0.40):
     """
-    Groups transitive matches (A-B and B-C -> {A, B, C}) using Disjoint Set Union,
-    and computes graph density to distinguish tight copy rings from loose chains.
+    Kruskal-ordered, density-constrained DSU.
+    Merges strongest matches first and blocks weak bridge edges that would
+    chain unrelated groups into a single low-density mega-ring.
+    Returns: (clusters, bridge_pairs)
     """
-    parent = {}
+    if not suspicious_pairs:
+        return [], []
+
+    adj = defaultdict(dict)
+    for pair in suspicious_pairs:
+        u, v = pair["student_1"], pair["student_2"]
+        adj[u][v] = pair
+        adj[v][u] = pair
+
+    parent = {u: u for u in adj}
+    members = {u: {u} for u in adj}
+    comp_edges = {u: [] for u in adj}
 
     def find(x):
         while parent[x] != x:
@@ -148,43 +163,63 @@ def build_plagiarism_clusters(suspicious_pairs):
             x = parent[x]
         return x
 
-    def union(a, b):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
+    sorted_pairs = sorted(suspicious_pairs, key=lambda x: x["similarity_score"], reverse=True)
 
-    for pair in suspicious_pairs:
+    for pair in sorted_pairs:
         u, v = pair["student_1"], pair["student_2"]
-        if u not in parent:
-            parent[u] = u
-        if v not in parent:
-            parent[v] = v
-        union(u, v)
+        ra, rb = find(u), find(v)
+        if ra == rb:
+            continue
 
-    members_by_root = defaultdict(set)
-    pairs_by_root = defaultdict(list)
+        # Count all flagged edges bridging component ra and component rb
+        small, large = (ra, rb) if len(members[ra]) <= len(members[rb]) else (rb, ra)
+        cross_pairs = [
+            edge_pair
+            for node in members[small]
+            for nbr, edge_pair in adj[node].items()
+            if nbr in members[large]
+        ]
 
-    for pair in suspicious_pairs:
-        root = find(pair["student_1"])
-        members_by_root[root].add(pair["student_1"])
-        members_by_root[root].add(pair["student_2"])
-        pairs_by_root[root].append(pair)
+        size_a, size_b = len(members[ra]), len(members[rb])
+        merged_size = size_a + size_b
+        merged_edge_count = len(comp_edges[ra]) + len(comp_edges[rb]) + len(cross_pairs)
+        max_merged_edges = merged_size * (merged_size - 1) // 2
+
+        cross_density = len(cross_pairs) / (size_a * size_b)
+        merged_density = merged_edge_count / max_merged_edges
+
+        if cross_density >= min_cross_density and merged_density >= min_merged_density:
+            parent[small] = large
+            members[large].update(members[small])
+            comp_edges[large].extend(comp_edges[small])
+            comp_edges[large].extend(cross_pairs)
+            del members[small]
+            del comp_edges[small]
+
+    # Any flagged pair whose endpoints stayed in different components is a cut bridge
+    bridge_pairs = [
+        p for p in sorted_pairs
+        if find(p["student_1"]) != find(p["student_2"])
+    ]
 
     clusters = []
-    for root, members in members_by_root.items():
-        c_pairs = sorted(pairs_by_root[root], key=lambda x: x["similarity_score"], reverse=True)
+    for root, comp_members in members.items():
+        c_pairs = comp_edges[root]
+        if not c_pairs:
+            continue
+        c_pairs.sort(key=lambda x: x["similarity_score"], reverse=True)
         scores = [p["similarity_score"] for p in c_pairs]
-        k = len(members)
+        k = len(comp_members)
         max_possible_edges = k * (k - 1) // 2
         density = round((len(c_pairs) / max_possible_edges) * 100, 1) if max_possible_edges > 0 else 100.0
 
         clusters.append({
-            "members": sorted(members),
+            "members": sorted(comp_members),
             "size": k,
             "max_similarity": max(scores),
             "avg_similarity": round(sum(scores) / len(scores), 2),
             "density": density,
-            "is_loose_chain": k >= 4 and density < 35.0,
+            "is_loose_chain": k >= 4 and density < 55.0,
             "pairs": c_pairs
         })
 
@@ -192,38 +227,35 @@ def build_plagiarism_clusters(suspicious_pairs):
     for idx, c in enumerate(clusters, start=1):
         c["cluster_id"] = idx
 
-    return clusters
+    return clusters, bridge_pairs
 
 
 # --- Fast Inverted-Index Batch Engine with Progress Reporting ---
 def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress_cb=None):
-    """
-    1. Parses all files into AST fingerprints (0% -> 35%)
-    2. Filters boilerplate & builds Inverted Index (35% -> 65%)
-    3. Exact mathematical pruning + full comparison on candidates only (65% -> 95%)
-    4. Builds DSU Plagiarism Clusters (95% -> 100%)
-    """
     def report(pct, msg):
         if progress_cb:
             progress_cb(pct, msg)
+        # Yield Python GIL briefly so Uvicorn answers /health and /jobs/{id} on 0.1 vCPU
+        time.sleep(0.005)
 
     filenames = list(file_dict.keys())
     n = len(filenames)
     total_possible_pairs = n * (n - 1) // 2
 
-    # Stage 1: Parse ASTs (0% - 35%)
+    # Stage 1: Parse ASTs (5% - 35%)
     fingerprints = {}
     for idx, name in enumerate(filenames):
         fingerprints[name] = analyze_code(file_dict[name])
         if idx % 20 == 0 or idx == n - 1:
-            pct = int(((idx + 1) / n) * 35)
+            pct = 5 + int(((idx + 1) / n) * 30)
             report(pct, f"Parsing C++ ASTs ({idx + 1}/{n} files)...")
 
     # Stage 2: Boilerplate Filter & Inverted Index (35% - 65%)
     report(38, "Filtering common competitive programming boilerplate...")
     boilerplate_hashes = find_boilerplate_hashes(fingerprints, max_doc_freq=max_doc_freq)
+    boilerplate_count = len(boilerplate_hashes)
 
-    inverted_index = defaultdict(list)  # hash -> list of (file_idx, count)
+    inverted_index = defaultdict(list)
     hash_weight = {}
     file_total_weight = [0.0] * n
 
@@ -238,7 +270,6 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
             file_total_weight[i] += cnt * w
             inverted_index[h].append((i, cnt))
 
-    # Accumulate exact weighted intersection via inverted index
     candidates = []
     min_subtree_needed = max(0.0, (threshold - 45.0) / 0.55)
 
@@ -264,7 +295,6 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
             if union_w <= 0:
                 continue
             exact_subtree_score = (inter_w / union_w) * 100.0
-            # Exact upper bound: only keep pairs that can mathematically reach `threshold`
             if exact_subtree_score >= min_subtree_needed:
                 candidates.append((i, j))
 
@@ -272,34 +302,42 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
             pct = 40 + int(((i + 1) / n) * 25)
             report(pct, f"Indexing & pruning pairs ({i + 1}/{n} files)...")
 
-    # Stage 3: Full Hybrid Comparison ONLY on Surviving Candidates (65% - 95%)
+    # Free inverted index before verification to lower peak RAM
+    del inverted_index, hash_weight, file_total_weight
+
+    # Stage 3: Full Hybrid Comparison on Candidates (highlights computed on-demand later)
     results = []
     num_candidates = len(candidates)
     report(66, f"Pruned {total_possible_pairs - num_candidates} pairs. Verifying {num_candidates} candidates...")
 
     for idx, (i, j) in enumerate(candidates):
         name1, name2 = filenames[i], filenames[j]
-        score, match1, match2 = compare_universal_fingerprints(
-            fingerprints[name1], fingerprints[name2], ignored_hashes=boilerplate_hashes
+        score, _, _ = compare_universal_fingerprints(
+            fingerprints[name1],
+            fingerprints[name2],
+            ignored_hashes=boilerplate_hashes,
+            include_highlights=False,
         )
         if score >= threshold:
             results.append({
                 "student_1": name1,
                 "student_2": name2,
                 "similarity_score": score,
-                "shared_blocks_1": match1,
-                "shared_blocks_2": match2,
             })
 
         if num_candidates > 0 and (idx % 50 == 0 or idx == num_candidates - 1):
             pct = 66 + int(((idx + 1) / num_candidates) * 29)
             report(pct, f"Verifying candidates ({idx + 1}/{num_candidates})...")
 
+    # Release AST fingerprints from RAM before clustering and JSON serialization
+    del fingerprints, candidates, boilerplate_hashes
+    gc.collect()
+
     results.sort(key=lambda x: x["similarity_score"], reverse=True)
 
-    # Stage 4: Build Transitive Plagiarism Clusters via DSU (95% - 100%)
-    report(96, "Grouping transitive plagiarism rings (DSU)...")
-    clusters = build_plagiarism_clusters(results)
+    # Stage 4: Build Density-Constrained Plagiarism Clusters (95% - 100%)
+    report(96, "Grouping plagiarism rings (Density-Constrained DSU)...")
+    clusters, bridge_pairs = build_plagiarism_clusters(results)
 
     flagged_names = {r["student_1"] for r in results} | {r["student_2"] for r in results}
     flagged_files_content = {name: file_dict[name] for name in flagged_names}
@@ -309,8 +347,9 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
     return {
         "suspicious_pairs": results,
         "clusters": clusters,
+        "bridge_pairs_cut": len(bridge_pairs),
         "total_comparisons_made": total_possible_pairs,
         "candidates_verified": num_candidates,
-        "boilerplate_subtrees_ignored": len(boilerplate_hashes),
+        "boilerplate_subtrees_ignored": boilerplate_count,
         "files_content": flagged_files_content,
     }

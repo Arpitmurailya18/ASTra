@@ -12,6 +12,7 @@ function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [jobProgress, setJobProgress] = useState(0);
   const [jobMessage, setJobMessage] = useState('');
+  const [jobError, setJobError] = useState('');
   const [fileCache, setFileCache] = useState({});
   const [threshold, setThreshold] = useState(80);
 
@@ -48,7 +49,7 @@ function App() {
   // --- Cleanup Polling on Unmount ---
   const stopPolling = () => {
     if (pollIntervalRef.current) {
-      clearInterval(pollIntervalRef.current);
+      clearTimeout(pollIntervalRef.current);
       pollIntervalRef.current = null;
     }
   };
@@ -80,16 +81,21 @@ function App() {
   // --- Poll Job Progress Every 500ms ---
   const startPollingJob = (jobId) => {
     stopPolling();
+    setJobError('');
+    let consecutiveFailures = 0;
 
-    pollIntervalRef.current = setInterval(async () => {
+    const pollOnce = async () => {
       try {
         const res = await fetch(`${API_BASE}/jobs/${jobId}`);
-        if (!res.ok) {
+        if (res.status === 404) {
           stopPolling();
           setIsProcessing(false);
+          setJobError('Scan job expired or backend restarted. Please re-run.');
           return;
         }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
+        consecutiveFailures = 0;
         const data = await res.json();
         setJobProgress(data.progress || 0);
         setJobMessage(data.message || 'Processing...');
@@ -99,22 +105,36 @@ function App() {
           setIsProcessing(false);
           setBatchResults(data.result);
           setFileCache(data.result.files_content || {});
-          setExpandedClusters({ 1: true }); // Auto-expand the largest ring
+          setExpandedClusters({ 1: true });
           setViewMode(data.result.clusters && data.result.clusters.length > 0 ? 'clusters' : 'pairs');
           if (localStorage.getItem('token')) {
             fetchHistory(localStorage.getItem('token'));
           }
-        } else if (data.status === 'failed') {
+          return;
+        }
+
+        if (data.status === 'failed') {
           stopPolling();
           setIsProcessing(false);
-          alert(data.error || 'Background scan failed.');
+          setJobError(data.error || 'Background scan failed.');
+          return;
         }
+
+        pollIntervalRef.current = setTimeout(pollOnce, 1200);
       } catch (err) {
-        stopPolling();
-        setIsProcessing(false);
-        alert('Lost connection to backend while polling scan progress.');
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 5) {
+          stopPolling();
+          setIsProcessing(false);
+          setJobError('Lost connection to backend after 5 retries. The server may have restarted.');
+          return;
+        }
+        setJobMessage(`Backend busy, retrying (${consecutiveFailures}/5)...`);
+        pollIntervalRef.current = setTimeout(pollOnce, 1500);
       }
-    }, 500);
+    };
+
+    pollOnce();
   };
 
   // --- Fetch Saved Scan History ---
@@ -356,11 +376,35 @@ function App() {
     }
   };
 
-  const loadPairIntoEditors = (pair) => {
-    setCode1(fileCache[pair.student_1] || '// Code not found');
-    setCode2(fileCache[pair.student_2] || '// Code not found');
+  const loadPairIntoEditors = async (pair) => {
+    const src1 = fileCache[pair.student_1] || '// Code not found';
+    const src2 = fileCache[pair.student_2] || '// Code not found';
+    setCode1(src1);
+    setCode2(src2);
+    applyHighlights([], []);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    applyHighlights(pair.shared_blocks_1, pair.shared_blocks_2);
+
+    // Backwards-compatible with older saved scans that already have highlights
+    if (pair.shared_blocks_1 && pair.shared_blocks_2) {
+      applyHighlights(pair.shared_blocks_1, pair.shared_blocks_2);
+      return;
+    }
+
+    if (!fileCache[pair.student_1] || !fileCache[pair.student_2]) return;
+
+    try {
+      const response = await fetch(`${API_BASE}/compare`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_code_1: src1, source_code_2: src2 })
+      });
+      if (response.ok) {
+        const data = await response.json();
+        applyHighlights(data.shared_blocks_1, data.shared_blocks_2);
+      }
+    } catch (err) {
+      console.error('Failed to fetch on-demand highlights:', err);
+    }
   };
 
   const toggleCluster = (clusterId) => {
@@ -580,6 +624,12 @@ function App() {
               Other scan actions are paused until this analysis completes.
             </p>
           </div>
+        )}
+        
+        {jobError && (
+            <div style={{ maxWidth: '520px', margin: '15px auto 0', backgroundColor: '#3b1d1d', color: '#f14c4c', padding: '12px 16px', borderRadius: '6px', border: '1px solid #f14c4c', fontSize: '14px' }}>
+              {jobError}
+            </div>
         )}
       </div>
 
