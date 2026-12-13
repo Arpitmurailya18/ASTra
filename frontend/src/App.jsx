@@ -112,7 +112,7 @@ function App() {
 
     const pingHealth = async () => {
       try {
-        const res = await fetch(`${API_BASE}/health`);
+        const res = await fetch(`${API_BASE}/status`);
         if (!cancelled && res.ok) {
           setServerStatus('ready');
           return;
@@ -581,7 +581,7 @@ function App() {
           </div>
 
           <span className={`status-pill ${serverStatus}`}>
-            {serverStatus === 'ready' && '● Engine Ready'}
+            {serverStatus === 'ready' && '● Engine Online'}
             {serverStatus === 'waking' && '⏳ Waking Server...'}
             {serverStatus === 'offline' && '● Engine Offline'}
           </span>

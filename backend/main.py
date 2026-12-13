@@ -161,6 +161,7 @@ class CodeSubmission(BaseModel):
 
 # --- Health Check ---
 @app.get("/health")
+@app.get("/status")
 def health_check():
     return {
         "status": "ok",
