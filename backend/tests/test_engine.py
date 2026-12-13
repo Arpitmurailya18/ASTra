@@ -206,3 +206,72 @@ def test_density_constrained_dsu_cuts_weak_bridge():
     assert all(c["density"] == 100.0 for c in clusters)
     assert len(bridge_pairs) == 1
     assert {bridge_pairs[0]["student_1"], bridge_pairs[0]["student_2"]} == {"C", "D"}
+
+
+PY_DP_ORIGINAL = """
+import sys
+
+def solve():
+    n, cap = map(int, sys.stdin.readline().split())
+    wt, val = [], []
+    for _ in range(n):
+        w, v = map(int, sys.stdin.readline().split())
+        wt.append(w)
+        val.append(v)
+    dp = [0] * (cap + 1)
+    for i in range(n):
+        for w in range(cap, wt[i] - 1, -1):
+            if dp[w - wt[i]] + val[i] > dp[w]:
+                dp[w] = dp[w - wt[i]] + val[i]
+    print(dp[cap])
+"""
+
+PY_DP_OBFUSCATED = """
+import sys
+
+# Completely renamed identifiers and swapped outer loop to while
+def knapsack():
+    items, limit = map(int, sys.stdin.readline().split())
+    cost, profit = [], []
+    k = 0
+    while k < items:
+        c, p = map(int, sys.stdin.readline().split())
+        cost.append(c)
+        profit.append(p)
+        k += 1
+    best = [0] * (limit + 1)
+    idx = 0
+    while idx < items:
+        for rem in range(limit, cost[idx] - 1, -1):
+            if best[rem - cost[idx]] + profit[idx] > best[rem]:
+                best[rem] = best[rem - cost[idx]] + profit[idx]
+        idx += 1
+    print(best[limit])
+"""
+
+
+def test_python_ast_normalization_catches_obfuscation():
+    fp1 = analyze_code(PY_DP_ORIGINAL, lang="python")
+    fp2 = analyze_code(PY_DP_OBFUSCATED, lang="python")
+    score, blocks1, blocks2 = compare_universal_fingerprints(fp1, fp2, include_highlights=True)
+
+    assert score >= 75.0
+    assert len(blocks1) > 0
+    assert len(blocks2) > 0
+
+
+def test_mixed_language_batch_isolates_cpp_and_python():
+    files = {
+        "alice.cpp": DP_ORIGINAL,
+        "bob.cpp": DP_OBFUSCATED,
+        "py_alice.py": PY_DP_ORIGINAL,
+        "py_bob.py": PY_DP_OBFUSCATED,
+    }
+    result = run_fast_batch_engine(files, threshold=75.0, max_doc_freq=0.65)
+    pair_sets = [{p["student_1"], p["student_2"]} for p in result["suspicious_pairs"]]
+
+    assert {"alice.cpp", "bob.cpp"} in pair_sets
+    assert {"py_alice.py", "py_bob.py"} in pair_sets
+    # No cross-language pairs should ever be flagged
+    for p in result["suspicious_pairs"]:
+        assert p["student_1"].endswith(".py") == p["student_2"].endswith(".py")

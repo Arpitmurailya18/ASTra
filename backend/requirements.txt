@@ -6,3 +6,4 @@ sqlalchemy
 bcrypt
 PyJWT
 psycopg[binary]
+tree-sitter-python

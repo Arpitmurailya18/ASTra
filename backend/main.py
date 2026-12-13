@@ -103,7 +103,7 @@ def cleanup_old_jobs():
 
 
 def extract_zip_bytes(contents: bytes) -> dict:
-    """Safely extracts C++ files from raw ZIP bytes with zip-bomb protection."""
+    """Safely extracts C++/python files from raw ZIP bytes with zip-bomb protection."""
     file_dict = {}
     total_uncompressed = 0
 
@@ -112,11 +112,11 @@ def extract_zip_bytes(contents: bytes) -> dict:
             for info in zf.infolist():
                 if info.is_dir() or "__MACOSX" in info.filename or info.filename.startswith("."):
                     continue
-                if not info.filename.lower().endswith((".cpp", ".cc", ".cxx")):
+                if not info.filename.lower().endswith((".cpp", ".cc", ".cxx", ".py")):
                     continue
 
                 if len(file_dict) >= MAX_FILES_PER_SCAN:
-                    raise ValueError(f"ZIP archive exceeds maximum limit of {MAX_FILES_PER_SCAN} C++ files.")
+                    raise ValueError(f"ZIP archive exceeds maximum limit of {MAX_FILES_PER_SCAN} source files.")
 
                 with zf.open(info) as member_file:
                     raw_bytes = member_file.read(MAX_SINGLE_FILE_BYTES + 1)
@@ -133,7 +133,7 @@ def extract_zip_bytes(contents: bytes) -> dict:
         raise ValueError("Corrupted or invalid ZIP archive.")
 
     if len(file_dict) < 2:
-        raise ValueError("ZIP archive must contain at least 2 C++ (.cpp) files.")
+        raise ValueError("ZIP archive must contain at least 2 supported source files (.cpp, .py).")
 
     return file_dict
 
@@ -169,6 +169,7 @@ class BatchSubmission(BaseModel):
 class CodeSubmission(BaseModel):
     source_code_1: str
     source_code_2: str
+    language: str = "cpp"
 
 
 # --- Health Check ---
@@ -332,11 +333,13 @@ def compare_code(submission: CodeSubmission):
        len(submission.source_code_2.encode("utf-8")) > MAX_SINGLE_FILE_BYTES:
         raise HTTPException(status_code=413, detail="Single file exceeds 512 KB limit.")
 
-    fp1 = analyze_code(submission.source_code_1)
-    fp2 = analyze_code(submission.source_code_2)
+    lang = "python" if submission.language.lower() == "python" else "cpp"
+    fp1 = analyze_code(submission.source_code_1, lang=lang)
+    fp2 = analyze_code(submission.source_code_2, lang=lang)
     score, match1, match2 = compare_universal_fingerprints(fp1, fp2, include_highlights=True)
     return {
         "similarity_score": score,
+        "language": lang,
         "shared_blocks_1": match1,
         "shared_blocks_2": match2,
     }

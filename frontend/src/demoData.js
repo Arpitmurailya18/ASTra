@@ -5,7 +5,7 @@ using namespace std;
 `;
 
 export const DEMO_PAIR = {
-  name1: 'alice_dp.cpp',
+  name1: 'ansh_dp.cpp',
   code1: `${CP_TEMPLATE}
 int main() {
     fast_io;
@@ -26,7 +26,7 @@ int main() {
     return 0;
 }
 `,
-  name2: 'bob_obfuscated.cpp',
+  name2: 'arun_dp.cpp',
   code2: `${CP_TEMPLATE}
 // Completely renamed variables, types changed to long long, for -> while
 int main() {
@@ -58,12 +58,62 @@ int main() {
 `
 };
 
-// 6-file mini contest: 3-student Ring (alice, bob, charlie), 2-student Copy (dave, eve), 1 Original (frank)
+export const DEMO_PAIR_PYTHON = {
+  name1: 'asfaan_knapsack.py',
+  code1: `import sys
+
+def solve():
+    n, cap = map(int, sys.stdin.readline().split())
+    wt, val = [], []
+    for _ in range(n):
+        w, v = map(int, sys.stdin.readline().split())
+        wt.append(w)
+        val.append(v)
+
+    dp = [0] * (cap + 1)
+    for i in range(n):
+        for w in range(cap, wt[i] - 1, -1):
+            if dp[w - wt[i]] + val[i] > dp[w]:
+                dp[w] = dp[w - wt[i]] + val[i]
+    print(dp[cap])
+
+if __name__ == "__main__":
+    solve()
+`,
+  name2: 'krishna_knapsack.py',
+  code2: `import sys
+
+# Renamed variables and swapped outer loops to while
+def knapsack():
+    items, limit = map(int, sys.stdin.readline().split())
+    cost, profit = [], []
+    k = 0
+    while k < items:
+        c, p = map(int, sys.stdin.readline().split())
+        cost.append(c)
+        profit.append(p)
+        k += 1
+
+    best = [0] * (limit + 1)
+    idx = 0
+    while idx < items:
+        for rem in range(limit, cost[idx] - 1, -1):
+            if best[rem - cost[idx]] + profit[idx] > best[rem]:
+                best[rem] = best[rem - cost[idx]] + profit[idx]
+        idx += 1
+    print(best[limit])
+
+if __name__ == "__main__":
+    knapsack()
+`
+};
+
+// 8-file mini contest: 3-student Ring (alice, bob, charlie), 2-student Copy (dave, eve), 1 Original (frank)
 export const DEMO_CONTEST_FILES = [
-  { filename: 'alice_ring1.cpp', source_code: DEMO_PAIR.code1 },
-  { filename: 'bob_ring1.cpp', source_code: DEMO_PAIR.code2 },
+  { filename: 'ansh_ring1.cpp', source_code: DEMO_PAIR.code1 },
+  { filename: 'arun_ring1.cpp', source_code: DEMO_PAIR.code2 },
   {
-    filename: 'charlie_ring1.cpp',
+    filename: 'chinmay_ring1.cpp',
     source_code: `${CP_TEMPLATE}
 using ll = long long;
 int main() {
@@ -88,7 +138,7 @@ int main() {
 `
   },
   {
-    filename: 'dave_ring2.cpp',
+    filename: 'himanshu_ring2.cpp',
     source_code: `${CP_TEMPLATE}
 int solve_bfs(int n, vector<vector<int>>& adj, int src, int dst) {
     vector<int> dist(n + 1, -1);
@@ -125,7 +175,7 @@ int main() {
 `
   },
   {
-    filename: 'eve_ring2.cpp',
+    filename: 'raghav_ring2.cpp',
     source_code: `${CP_TEMPLATE}
 long long shortest_path(long long nodes, vector<vector<long long>>& g, long long s, long long t) {
     vector<long long> d(nodes + 1, -1);
@@ -164,7 +214,7 @@ int main() {
 `
   },
   {
-    filename: 'frank_original.cpp',
+    filename: 'arpit_original.cpp',
     source_code: `${CP_TEMPLATE}
 long long power_mod(long long base, long long exp, long long mod) {
     long long res = 1;
@@ -189,5 +239,8 @@ int main() {
     return 0;
 }
 `
-  }
+  },
+
+  { filename: 'asfaan_ring3.py', source_code: DEMO_PAIR_PYTHON.code1 },
+  { filename: 'krishna_ring3.py', source_code: DEMO_PAIR_PYTHON.code2 },
 ];

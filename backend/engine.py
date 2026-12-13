@@ -6,20 +6,46 @@ import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tree_sitter_cpp as tscpp
+import tree_sitter_python as tspython
 from tree_sitter import Language, Parser
 
-CPP_LANGUAGE = Language(tscpp.language())
+LANGUAGES = {
+    "cpp": Language(tscpp.language()),
+    "python": Language(tspython.language()),
+}
 AST_PARSE_WORKERS = max(1, int(os.getenv("AST_PARSE_WORKERS", "1")))
 _thread_local = threading.local()
 
-def get_thread_parser():
-    if not hasattr(_thread_local, "parser"):
-        p = Parser()
-        p.language = CPP_LANGUAGE
-        _thread_local.parser = p
-    return _thread_local.parser
+SUPPORTED_EXTENSIONS = (".cpp", ".cc", ".cxx", ".py")
 
-IGNORED_NODES = {"comment", "type_qualifier", "storage_class_specifier"}
+def detect_language(filename: str) -> str:
+    return "python" if filename.lower().endswith(".py") else "cpp"
+
+def get_thread_parser(lang: str = "cpp"):
+    lang = lang if lang in LANGUAGES else "cpp"
+    if not hasattr(_thread_local, "parsers"):
+        _thread_local.parsers = {}
+    if lang not in _thread_local.parsers:
+        p = Parser()
+        p.language = LANGUAGES[lang]
+        _thread_local.parsers[lang] = p
+    return _thread_local.parsers[lang]
+
+IGNORED_NODES = {
+    "comment", 
+    "type_qualifier", 
+    "storage_class_specifier", 
+    "preproc_include",
+    "using_declaration",
+    "import_statement",
+    "import_from_statement",
+    }
+
+LOOP_TYPES = {"for_statement", "while_statement", "do_statement", "for_range_loop"}
+LITERAL_NUM_TYPES = {"number_literal", "integer", "float"}
+LITERAL_STR_TYPES = {"string_literal", "string"}
+TYPE_TYPES = {"primitive_type", "sized_type_specifier", "type_identifier"}
+
 MIN_SUBTREE_SIZE = 3
 MAX_SUBTREE_SIZE = 25
 MIN_HIGHLIGHT_SIZE = 5
@@ -35,10 +61,22 @@ NODE_NORMALIZATION = {
     "do_statement": "LOOP",
 }
 
+def canonical_node_type(node_type: str) -> str:
+    if node_type in LOOP_TYPES:
+        return "LOOP"
+    if node_type == "identifier":
+        return "VAR"
+    if node_type in LITERAL_NUM_TYPES:
+        return "NUM"
+    if node_type in LITERAL_STR_TYPES:
+        return "STR"
+    if node_type in TYPE_TYPES:
+        return "TYPE"
+    return node_type
 
-def get_ast_from_string(code_string):
+def get_ast_from_string(code_string: str, lang: str = "cpp"):
     code_bytes = bytes(code_string, "utf8")
-    tree = get_thread_parser().parse(code_bytes)
+    tree = get_thread_parser(lang).parse(code_bytes)
     return tree.root_node
 
 
@@ -78,8 +116,8 @@ def hash_subtrees(node, subtrees, node_counts):
     return node_hash, subtree_size
 
 
-def analyze_code(code_string):
-    root = get_ast_from_string(code_string)
+def analyze_code(code_string, lang="cpp"):
+    root = get_ast_from_string(code_string, lang)
     subtrees = defaultdict(list)
     node_counts = defaultdict(int)
     hash_subtrees(root, subtrees, node_counts)
@@ -249,6 +287,7 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
         time.sleep(0.005)
 
     filenames = list(file_dict.keys())
+    file_langs = [detect_language(name) for name in filenames]
     n = len(filenames)
     total_possible_pairs = n * (n - 1) // 2
 
@@ -256,13 +295,18 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
     fingerprints = {}
     if AST_PARSE_WORKERS == 1 or n < 50:
         for idx, name in enumerate(filenames):
-            fingerprints[name] = analyze_code(file_dict[name])
+            # Sequential path
+            fingerprints[name] = analyze_code(file_dict[name], lang=detect_language(name))
             if idx % 20 == 0 or idx == n - 1:
                 pct = 5 + int(((idx + 1) / n) * 30)
                 report(pct, f"Parsing C++ ASTs ({idx + 1}/{n} files)...")
     else:
         with ThreadPoolExecutor(max_workers=AST_PARSE_WORKERS) as pool:
-            futures = {pool.submit(analyze_code, file_dict[name]): name for name in filenames}
+            # ThreadPoolExecutor path
+            futures = {
+                pool.submit(analyze_code, file_dict[name], detect_language(name)): name
+                for name in filenames
+            }
             done = 0
             for fut in as_completed(futures):
                 name = futures[fut]
@@ -308,7 +352,7 @@ def run_fast_batch_engine(file_dict, threshold=80.0, max_doc_freq=0.65, progress
             w = hash_weight[h]
             cnt_i = len(occs_i)
             for j, cnt_j in inverted_index[h]:
-                if j > i:
+                if j > i and file_langs[j] == file_langs[i]:
                     shared_weight[j] += min(cnt_i, cnt_j) * w
 
         wi = file_total_weight[i]

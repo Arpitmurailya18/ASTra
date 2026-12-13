@@ -1,10 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
 import Editor from '@monaco-editor/react';
-import { DEMO_PAIR, DEMO_CONTEST_FILES } from './demoData';
+import { DEMO_PAIR, DEMO_PAIR_PYTHON, DEMO_CONTEST_FILES } from './demoData';
 import RingGraph from './RingGraph';
 import './App.css';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
+const detectLang = (filename = '') => (/\.py$/i.test(filename) ? 'python' : 'cpp');
 
 function App() {
   // --- Navigation & Guide State ---
@@ -15,6 +16,7 @@ function App() {
   // --- Side-by-Side Inspector State ---
   const [label1, setLabel1] = useState(DEMO_PAIR.name1);
   const [label2, setLabel2] = useState(DEMO_PAIR.name2);
+  const [inspectorLang, setInspectorLang] = useState('cpp');
   const [code1, setCode1] = useState(DEMO_PAIR.code1);
   const [code2, setCode2] = useState(DEMO_PAIR.code2);
   const [singleResult, setSingleResult] = useState(null);
@@ -55,6 +57,10 @@ function App() {
   const decorations1Ref = useRef(null);
   const decorations2Ref = useRef(null);
   const pollIntervalRef = useRef(null);
+  const langDraftsRef = useRef({
+  cpp: { label1: DEMO_PAIR.name1, label2: DEMO_PAIR.name2, code1: DEMO_PAIR.code1, code2: DEMO_PAIR.code2 },
+  python: { label1: DEMO_PAIR_PYTHON.name1, label2: DEMO_PAIR_PYTHON.name2, code1: DEMO_PAIR_PYTHON.code1, code2: DEMO_PAIR_PYTHON.code2 },
+  });
 
   // --- Apply Monaco Highlights Safely Across Tab Switches ---
   const syncDecorations = (b1, b2) => {
@@ -327,9 +333,14 @@ function App() {
     setJobMessage('');
     setIsProcessing(false);
 
-    // Reset Side-by-Side Inspector so no private student code remains in Monaco
+    // Reset Side-by-Side Inspector and both language buffers
+    langDraftsRef.current = {
+      cpp: { label1: DEMO_PAIR.name1, label2: DEMO_PAIR.name2, code1: DEMO_PAIR.code1, code2: DEMO_PAIR.code2 },
+      python: { label1: DEMO_PAIR_PYTHON.name1, label2: DEMO_PAIR_PYTHON.name2, code1: DEMO_PAIR_PYTHON.code1, code2: DEMO_PAIR_PYTHON.code2 },
+    };
     setLabel1(DEMO_PAIR.name1);
     setLabel2(DEMO_PAIR.name2);
+    setInspectorLang('cpp');
     setCode1(DEMO_PAIR.code1);
     setCode2(DEMO_PAIR.code2);
     setSingleResult(null);
@@ -377,15 +388,30 @@ function App() {
     }
   };
 
+  const handleSwitchInspectorLang = (targetLang) => {
+    if (targetLang === inspectorLang) return;
+    // Save current workspace before switching so scanned files aren't lost
+    langDraftsRef.current[inspectorLang] = { label1, label2, code1, code2 };
+
+    const next = langDraftsRef.current[targetLang];
+    setInspectorLang(targetLang);
+    setLabel1(next.label1);
+    setLabel2(next.label2);
+    setCode1(next.code1);
+    setCode2(next.code2);
+    setSingleResult(null);
+    setHighlights({ b1: [], b2: [] });
+  };
+
   // --- Single Pair Compare & Demo ---
-  const runSingleCompare = async (src1 = code1, src2 = code2) => {
+  const runSingleCompare = async (src1 = code1, src2 = code2, lang = inspectorLang) => {
     if (isProcessing) return;
     setIsComparingPair(true);
     try {
       const response = await fetch(`${API_BASE}/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source_code_1: src1, source_code_2: src2 })
+        body: JSON.stringify({ source_code_1: src1, source_code_2: src2, language: lang })
       });
       const data = await response.json();
       setSingleResult(data);
@@ -398,12 +424,16 @@ function App() {
   };
 
   const handleLoadDemoPair = () => {
-    setLabel1(DEMO_PAIR.name1);
-    setLabel2(DEMO_PAIR.name2);
-    setCode1(DEMO_PAIR.code1);
-    setCode2(DEMO_PAIR.code2);
+    const demo = inspectorLang === 'python' ? DEMO_PAIR_PYTHON : DEMO_PAIR;
+    setLabel1(demo.name1);
+    setLabel2(demo.name2);
+    setCode1(demo.code1);
+    setCode2(demo.code2);
+    langDraftsRef.current[inspectorLang] = {
+      label1: demo.name1, label2: demo.name2, code1: demo.code1, code2: demo.code2
+    };
     setActiveTab('inspector');
-    runSingleCompare(DEMO_PAIR.code1, DEMO_PAIR.code2);
+    runSingleCompare(demo.code1, demo.code2, inspectorLang);
   };
 
   // --- Batch, ZIP & Demo Contest Submissions ---
@@ -443,13 +473,13 @@ function App() {
   const handleRunDemoContest = () => {
     setThreshold(75);
     setActiveTab('scanner');
-    submitBatchPayload(DEMO_CONTEST_FILES, 75, 'Running 6-file sample C++ contest...');
+    submitBatchPayload(DEMO_CONTEST_FILES, 75, 'Running 8-file sample C++ & Python contest...');
   };
 
   const processBatchFiles = async (fileList) => {
-    const files = Array.from(fileList).filter(f => /\.(cpp|cc|cxx)$/i.test(f.name));
+    const files = Array.from(fileList).filter(f => /\.(cpp|cc|cxx|py)$/i.test(f.name));
     if (files.length < 2) {
-      setJobError('Please select at least 2 C++ (.cpp) files.');
+      setJobError('Please select at least 2 C++ (.cpp) or Python (.py) files.');
       return;
     }
     const parsedFiles = await Promise.all(
@@ -459,7 +489,7 @@ function App() {
         reader.readAsText(file);
       }))
     );
-    submitBatchPayload(parsedFiles, threshold, `Uploading ${parsedFiles.length} C++ files...`);
+    submitBatchPayload(parsedFiles, threshold, `Uploading ${parsedFiles.length} source files...`);
   };
 
   const processZipFile = async (file) => {
@@ -509,16 +539,20 @@ function App() {
     } else if (dropped.length >= 2) {
       processBatchFiles(dropped);
     } else {
-      setJobError('Drop either 1 contest .zip archive or at least 2 .cpp files.');
+      setJobError('Drop either 1 contest .zip archive or at least 2 .cpp / .py files.');
     }
   };
 
   // --- Load Flagged Pair into Side-by-Side Inspector ---
   const loadPairIntoEditors = async (pair) => {
-    const src1 = fileCache[pair.student_1] || '// Code not found';
-    const src2 = fileCache[pair.student_2] || '// Code not found';
+    const pairLang = detectLang(pair.student_1);
+    const missingComment = pairLang === 'python' ? '# Code not found' : '// Code not found';
+    const src1 = fileCache[pair.student_1] || missingComment;
+    const src2 = fileCache[pair.student_2] || missingComment;
+
     setLabel1(pair.student_1);
     setLabel2(pair.student_2);
+    setInspectorLang(pairLang);
     setCode1(src1);
     setCode2(src2);
     setSingleResult({ similarity_score: pair.similarity_score });
@@ -536,7 +570,7 @@ function App() {
       const response = await fetch(`${API_BASE}/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source_code_1: src1, source_code_2: src2 })
+        body: JSON.stringify({ source_code_1: src1, source_code_2: src2, language: pairLang })
       });
       if (response.ok) {
         const data = await response.json();
@@ -590,7 +624,7 @@ function App() {
             </div>
             <div>
               <h1 className="brand-title">ASTra</h1>
-              <span className="brand-subtitle">C++ AST Anti-Cheat Engine</span>
+              <span className="brand-subtitle">C++ &amp; Python AST Anti-Cheat Engine</span>
             </div>
           </div>
 
@@ -650,7 +684,7 @@ function App() {
         {showGuide && (
           <section className="guide-card">
             <div className="guide-header">
-              <h2>How ASTra Detects C++ Plagiarism</h2>
+              <h2>How ASTra Detects C++ &amp; Python Plagiarism</h2>
               <button className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => setShowGuide(false)}>
                 Dismiss ✕
               </button>
@@ -659,7 +693,7 @@ function App() {
               <div className="guide-step">
                 <span className="guide-step-num">Step 1 · Upload or Demo</span>
                 <h4>Drop a Contest .ZIP or Try a Sample</h4>
-                <p>Upload up to 3,000 C++ files in a <code>.zip</code>, or click <strong>Run 6-File Demo</strong> to test instantly without any files.</p>
+                <p>Upload up to 3,000 C++ / Python files in a <code>.zip</code>, or click <strong>Run 6-File Demo</strong> to test instantly without any files.</p>
               </div>
               <div className="guide-step">
                 <span className="guide-step-num">Step 2 · Structural AST Analysis</span>
@@ -709,9 +743,9 @@ function App() {
                 onDragLeave={() => setIsDragging(false)}
                 onDrop={handleDrop}>
                 <div className="dropzone-icon">📦</div>
-                <h3>Drop Contest Archive (.zip) or C++ Files</h3>
+                <h3>Drop Contest Archive (.zip) or C++ / Python Files</h3>
                 <p>
-                  Supports up to 3,000 <code>.cpp</code> submissions per scan with automatic inverted-index pruning and boilerplate filtering.
+                  Supports up to 3,000 <code>.cpp</code> &amp; <code>.py</code> submissions per scan with automatic inverted-index pruning and boilerplate filtering.
                 </p>
 
                 <div className="upload-actions">
@@ -727,11 +761,11 @@ function App() {
                   </label>
 
                   <label className="btn btn-secondary" style={{ opacity: isProcessing ? 0.5 : 1, pointerEvents: isProcessing ? 'none' : 'auto' }}>
-                    Select Multiple .CPP
+                    Select .CPP / .PY Files
                     <input
                       type="file"
                       multiple
-                      accept=".cpp,.cc,.cxx"
+                      accept=".cpp,.cc,.cxx,.py"
                       disabled={isProcessing}
                       onChange={(e) => { processBatchFiles(e.target.files); e.target.value = null; }}
                       style={{ display: 'none' }}
@@ -765,14 +799,14 @@ function App() {
 
                 <div className="demo-box">
                   <p>
-                    <strong>First time here?</strong> Run a pre-built 6-file contest containing a 3-student obfuscated ring, a 2-student BFS copy, and 1 original solution.
+                    <strong>First time here?</strong> Run a pre-built <strong>8-file mixed contest</strong> (6 C++ &amp; 2 Python): a 3-student C++ ring, a 2-student C++ copy, a 2-student obfuscated Python pair, and 1 original C++ file.
                   </p>
                   <button
                     className="btn btn-demo"
                     style={{ width: '100%' }}
                     disabled={isProcessing}
                     onClick={handleRunDemoContest}>
-                    ⚡ Run 6-File Sample Contest
+                    ⚡ Run 8-File Mixed Demo (C++ &amp; Python)
                   </button>
                 </div>
               </div>
@@ -883,6 +917,9 @@ function App() {
                                   {isOpen ? '▼' : '▶'} Ring #{cluster.cluster_id}
                                 </span>
                                 <span className="badge badge-neutral">{cluster.size} students</span>
+                                <span className="badge badge-neutral">
+                                  {detectLang(cluster.members[0]) === 'python' ? 'Python' : 'C++'}
+                                </span>
                                 <span style={{ fontSize: '13px', color: '#94a3b8' }}>
                                   Max <strong style={{ color: '#f43f5e' }}>{cluster.max_similarity}%</strong> · Avg <strong>{cluster.avg_similarity}%</strong>
                                   {cluster.density !== undefined && (
@@ -1006,6 +1043,18 @@ function App() {
                   onClick={handleLoadDemoPair}>
                   Load Obfuscated Demo Pair
                 </button>
+                <div className="segmented-control">
+                  <button
+                    className={`segmented-btn ${inspectorLang === 'cpp' ? 'active' : ''}`}
+                    onClick={() => handleSwitchInspectorLang('cpp')}>
+                    C++
+                  </button>
+                  <button
+                    className={`segmented-btn ${inspectorLang === 'python' ? 'active' : ''}`}
+                    onClick={() => handleSwitchInspectorLang('python')}>
+                    Python
+                  </button>
+                </div>
               </div>
 
               {singleResult && (
@@ -1019,11 +1068,13 @@ function App() {
               <div className="editor-pane">
                 <div className="editor-pane-header">
                   <span>{label1}</span>
-                  <span style={{ color: '#64748b', fontSize: '11.5px' }}>C++</span>
+                  <span style={{ color: '#64748b', fontSize: '11.5px' }}>
+                    {inspectorLang === 'python' ? 'Python' : 'C++'}
+                  </span>
                 </div>
                 <Editor
                   height="56vh"
-                  defaultLanguage="cpp"
+                  language={inspectorLang}
                   theme="vs-dark"
                   value={code1}
                   onChange={(val) => setCode1(val || '')}
@@ -1035,11 +1086,13 @@ function App() {
               <div className="editor-pane">
                 <div className="editor-pane-header">
                   <span>{label2}</span>
-                  <span style={{ color: '#64748b', fontSize: '11.5px' }}>C++</span>
+                  <span style={{ color: '#64748b', fontSize: '11.5px' }}>
+                    {inspectorLang === 'python' ? 'Python' : 'C++'}
+                  </span>
                 </div>
                 <Editor
                   height="56vh"
-                  defaultLanguage="cpp"
+                  language={inspectorLang}
                   theme="vs-dark"
                   value={code2}
                   onChange={(val) => setCode2(val || '')}
@@ -1062,7 +1115,7 @@ function App() {
                 </p>
                 <button
                   className="btn btn-primary"
-                  onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); setShowPassword(false);}}>
+                  onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); setShowPassword(false); }}>
                   Login or Create Account
                 </button>
               </div>
