@@ -13,6 +13,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, sta
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from database import engine, Base, get_db, SessionLocal
@@ -32,6 +33,16 @@ from engine import (
 )
 
 Base.metadata.create_all(bind=engine)
+
+def ensure_schema_updates():
+    inspector = inspect(engine)
+    if "users" in inspector.get_table_names():
+        columns = [col["name"] for col in inspector.get_columns("users")]
+        if "name" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE users ADD COLUMN name VARCHAR(120)"))
+
+ensure_schema_updates()
 
 app = FastAPI(title="ASTra C++ Plagiarism Engine")
 
@@ -145,6 +156,7 @@ def get_optional_user(
 class AuthRequest(BaseModel):
     email: str
     password: str
+    name: Optional[str] = None
 
 class FileData(BaseModel):
     filename: str
@@ -173,19 +185,22 @@ def health_check():
 # --- Auth Endpoints ---
 @app.post("/register")
 def register(req: AuthRequest, db: Session = Depends(get_db)):
+    name = (req.name or "").strip()
     email = req.email.strip().lower()
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Please enter your name or organization (min 2 characters).")
     if len(req.password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail="Email is already registered.")
 
-    user = User(email=email, hashed_password=hash_password(req.password))
+    user = User(name=name, email=email, hashed_password=hash_password(req.password))
     db.add(user)
     db.commit()
     db.refresh(user)
 
     token = create_access_token(user.id, user.email)
-    return {"access_token": token, "email": user.email}
+    return {"access_token": token, "email": user.email, "name": user.name or ""}
 
 
 @app.post("/login")
@@ -196,7 +211,7 @@ def login(req: AuthRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
 
     token = create_access_token(user.id, user.email)
-    return {"access_token": token, "email": user.email}
+    return {"access_token": token, "email": user.email, "name": user.name or ""}
 
 
 # --- Background Worker ---

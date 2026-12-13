@@ -42,6 +42,9 @@ function App() {
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [userName, setUserName] = useState(() => localStorage.getItem('userName') || '');
+  const [nameInput, setNameInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [history, setHistory] = useState([]);
 
@@ -264,12 +267,15 @@ function App() {
     e.preventDefault();
     setAuthError('');
     const endpoint = authMode === 'login' ? '/login' : '/register';
+    const payload = authMode === 'register'
+      ? { name: nameInput, email: emailInput, password: passwordInput }
+      : { email: emailInput, password: passwordInput };
 
     try {
       const res = await fetch(`${API_BASE}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: emailInput, password: passwordInput })
+        body: JSON.stringify(payload)
       });
       const data = await res.json();
 
@@ -280,6 +286,7 @@ function App() {
 
       localStorage.setItem('token', data.access_token);
       localStorage.setItem('userEmail', data.email);
+      localStorage.setItem('userName', data.name || '');
 
       if (unclaimedJobId) {
         await claimGuestScan(unclaimedJobId, data.access_token);
@@ -287,9 +294,12 @@ function App() {
 
       setToken(data.access_token);
       setUserEmail(data.email);
+      setUserName(data.name || '');
       setShowAuthModal(false);
+      setNameInput('');
       setEmailInput('');
       setPasswordInput('');
+      setShowPassword(false);
     } catch (err) {
       setAuthError('Could not connect to backend.');
     }
@@ -299,8 +309,10 @@ function App() {
     stopPolling();
     localStorage.removeItem('token');
     localStorage.removeItem('userEmail');
+    localStorage.removeItem('userName');
     setToken('');
     setUserEmail('');
+    setUserName('');
     setHistory([]);
 
     // Wipe active scan results and cached student source code
@@ -596,7 +608,9 @@ function App() {
 
           {token ? (
             <>
-              <span style={{ fontSize: '13px', color: '#94a3b8' }}>{userEmail}</span>
+              <span style={{ fontSize: '13px', color: '#94a3b8' }} title={userEmail}>
+                {userName || userEmail}
+              </span>
               <button className="btn btn-secondary" onClick={handleLogout} disabled={isProcessing}>
                 Logout
               </button>
@@ -605,12 +619,22 @@ function App() {
             <>
               <button
                 className="btn btn-ghost"
-                onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); }}>
+                onClick={() => {
+                  setAuthMode('login');
+                  setAuthError('');
+                  setShowPassword(false);
+                  setShowAuthModal(true);
+                }}>
                 Login
               </button>
               <button
                 className="btn btn-primary"
-                onClick={() => { setAuthMode('register'); setAuthError(''); setShowAuthModal(true); }}>
+                onClick={() => {
+                  setAuthMode('register');
+                  setAuthError('');
+                  setShowPassword(false);
+                  setShowAuthModal(true);
+                }}>
                 Register
               </button>
             </>
@@ -1014,7 +1038,7 @@ function App() {
                 </p>
                 <button
                   className="btn btn-primary"
-                  onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); }}>
+                  onClick={() => { setAuthMode('login'); setAuthError(''); setShowAuthModal(true); setShowPassword(false);}}>
                   Login or Create Account
                 </button>
               </div>
@@ -1082,6 +1106,17 @@ function App() {
               {authMode === 'login' ? 'Sign in to access your saved contest scans.' : 'Save scan reports and reload plagiarism rings anytime.'}
             </p>
             <form onSubmit={handleAuthSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {authMode === 'register' && (
+                <input
+                  className="modal-input"
+                  type="text"
+                  placeholder="Full Name or Organization"
+                  required
+                  value={nameInput}
+                  onChange={(e) => setNameInput(e.target.value)}
+                />
+              )}
+
               <input
                 className="modal-input"
                 type="email"
@@ -1090,19 +1125,42 @@ function App() {
                 value={emailInput}
                 onChange={(e) => setEmailInput(e.target.value)}
               />
-              <input
-                className="modal-input"
-                type="password"
-                placeholder="Password (min 6 characters)"
-                required
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-              />
+
+              <div className="password-field">
+                <input
+                  className="modal-input"
+                  type={showPassword ? 'text' : 'password'}
+                  placeholder="Password (min 6 characters)"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="password-toggle"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword(prev => !prev)}
+                >
+                  {showPassword ? (
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                      <line x1="1" y1="1" x2="23" y2="23" />
+                    </svg>
+                  ) : (
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  )}
+                </button>
+              </div>
+
               {authError && <div className="error-banner" style={{ marginTop: 0 }}>{authError}</div>}
               <button type="submit" className="btn btn-primary" style={{ padding: '10px', marginTop: '4px' }}>
                 {authMode === 'login' ? 'Sign In' : 'Sign Up'}
               </button>
-              <button type="button" className="btn btn-ghost" onClick={() => setShowAuthModal(false)}>
+              <button type="button" className="btn btn-ghost" onClick={() => { setShowAuthModal(false); setShowPassword(false); }}>
                 Cancel
               </button>
             </form>
