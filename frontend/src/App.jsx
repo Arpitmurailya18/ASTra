@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import Editor from '@monaco-editor/react';
 import { DEMO_PAIR, DEMO_CONTEST_FILES } from './demoData';
+import RingGraph from './RingGraph';
 import './App.css';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -34,6 +35,7 @@ function App() {
   // --- Cluster UI State ---
   const [viewMode, setViewMode] = useState('clusters');
   const [expandedClusters, setExpandedClusters] = useState({});
+  const [ringSubView, setRingSubView] = useState({}); // { [clusterId]: 'graph' | 'table' }
 
   // --- Auth & History State ---
   const [token, setToken] = useState(() => localStorage.getItem('token') || '');
@@ -901,30 +903,52 @@ function App() {
 
                             {isOpen && (
                               <div className="ring-body">
-                                <table className="data-table">
-                                  <thead>
-                                    <tr>
-                                      <th>Student 1</th>
-                                      <th>Student 2</th>
-                                      <th>Similarity</th>
-                                      <th>Action</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {cluster.pairs.map((pair, idx) => (
-                                      <tr key={idx}>
-                                        <td className="mono-file">{pair.student_1}</td>
-                                        <td className="mono-file">{pair.student_2}</td>
-                                        <td style={{ color: '#f43f5e', fontWeight: 700 }}>{pair.similarity_score}%</td>
-                                        <td>
-                                          <button className="btn btn-primary" style={{ padding: '5px 11px', fontSize: '12.5px' }} onClick={() => loadPairIntoEditors(pair)}>
-                                            🔍 View Code
-                                          </button>
-                                        </td>
+                                <div className="ring-view-bar">
+                                  <span style={{ fontSize: '12.5px', color: '#94a3b8' }}>
+                                    {cluster.pairs.length} flagged {cluster.pairs.length === 1 ? 'link' : 'links'} inside Ring #{cluster.cluster_id}
+                                  </span>
+                                  <div className="segmented-control">
+                                    <button
+                                      className={`segmented-btn ${(ringSubView[cluster.cluster_id] || (cluster.size >= 3 ? 'graph' : 'table')) === 'graph' ? 'active' : ''}`}
+                                      onClick={() => setRingSubView(prev => ({ ...prev, [cluster.cluster_id]: 'graph' }))}>
+                                      🕸️ Graph
+                                    </button>
+                                    <button
+                                      className={`segmented-btn ${(ringSubView[cluster.cluster_id] || (cluster.size >= 3 ? 'graph' : 'table')) === 'table' ? 'active' : ''}`}
+                                      onClick={() => setRingSubView(prev => ({ ...prev, [cluster.cluster_id]: 'table' }))}>
+                                      📋 Table
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {(ringSubView[cluster.cluster_id] || (cluster.size >= 3 ? 'graph' : 'table')) === 'graph' ? (
+                                  <RingGraph cluster={cluster} onSelectPair={loadPairIntoEditors} />
+                                ) : (
+                                  <table className="data-table">
+                                    <thead>
+                                      <tr>
+                                        <th>Student 1</th>
+                                        <th>Student 2</th>
+                                        <th>Similarity</th>
+                                        <th>Action</th>
                                       </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
+                                    </thead>
+                                    <tbody>
+                                      {cluster.pairs.map((pair, idx) => (
+                                        <tr key={idx}>
+                                          <td className="mono-file">{pair.student_1}</td>
+                                          <td className="mono-file">{pair.student_2}</td>
+                                          <td style={{ color: '#f43f5e', fontWeight: 700 }}>{pair.similarity_score}%</td>
+                                          <td>
+                                            <button className="btn btn-primary" style={{ padding: '5px 11px', fontSize: '12.5px' }} onClick={() => loadPairIntoEditors(pair)}>
+                                              🔍 View Code
+                                            </button>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                )}
                               </div>
                             )}
                           </div>
