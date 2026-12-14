@@ -62,7 +62,7 @@
 ## Quick Start (Docker Compose)
 
 ```bash
-git clone [https://github.com/Arpitmurailya18/ASTra.git](https://github.com/Arpitmurailya18/ASTra.git)
+git clone https://github.com/Arpitmurailya18/ASTra.git
 cd ASTra
 docker compose up --build
 ```
