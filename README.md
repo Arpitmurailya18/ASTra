@@ -51,11 +51,11 @@
 ## Screenshots
 
 <!-- Drop screenshots into docs/screenshots/ and uncomment below -->
-<!--
-![ASTra Contest Scanner & KPI Dashboard](docs/screenshots/scanner-dashboard.png)
-![Interactive SVG Plagiarism Ring Graph](docs/screenshots/ring-graph.png)
-![Side-by-Side Monaco AST Inspector](docs/screenshots/monaco-inspector.png)
--->
+
+[ASTra Contest Scanner & KPI Dashboard](docs/screenshots/scanner-dashboard.png)
+[Interactive SVG Plagiarism Ring Graph](docs/screenshots/ring-graph.png)
+[Side-by-Side Monaco AST Inspector](docs/screenshots/monaco-inspector.png)
+
 
 ---
 
