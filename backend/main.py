@@ -34,6 +34,7 @@ from engine import (
 
 Base.metadata.create_all(bind=engine)
 
+
 def ensure_schema_updates():
     inspector = inspect(engine)
     if "users" in inspector.get_table_names():
@@ -42,14 +43,16 @@ def ensure_schema_updates():
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE users ADD COLUMN name VARCHAR(120)"))
 
+
 ensure_schema_updates()
 
-app = FastAPI(title="ASTra C++ Plagiarism Engine")
+app = FastAPI(title="ASTra C++ & Python Plagiarism Engine")
 
 # --- Production Limits ---
+SUPPORTED_EXTENSIONS = (".cpp", ".cc", ".cxx", ".py")
 MAX_ZIP_UPLOAD_BYTES = 25 * 1024 * 1024      # 25 MB compressed ZIP limit
 MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024   # 100 MB total extracted text limit
-MAX_SINGLE_FILE_BYTES = 512 * 1024           # 512 KB per .cpp file
+MAX_SINGLE_FILE_BYTES = 512 * 1024           # 512 KB per source file
 MAX_FILES_PER_SCAN = 3000                    # Max submissions per batch/ZIP
 JOB_TTL_SECONDS = 600                        # Evict finished jobs from RAM after 10 mins
 MAX_STORED_JOBS = 3                          # Keep at most 3 completed jobs in RAM (512 MB safe)
@@ -103,7 +106,7 @@ def cleanup_old_jobs():
 
 
 def extract_zip_bytes(contents: bytes) -> dict:
-    """Safely extracts C++/python files from raw ZIP bytes with zip-bomb protection."""
+    """Safely extracts C++ & Python files from raw ZIP bytes with zip-bomb protection."""
     file_dict = {}
     total_uncompressed = 0
 
@@ -112,7 +115,7 @@ def extract_zip_bytes(contents: bytes) -> dict:
             for info in zf.infolist():
                 if info.is_dir() or "__MACOSX" in info.filename or info.filename.startswith("."):
                     continue
-                if not info.filename.lower().endswith((".cpp", ".cc", ".cxx", ".py")):
+                if not info.filename.lower().endswith(SUPPORTED_EXTENSIONS):
                     continue
 
                 if len(file_dict) >= MAX_FILES_PER_SCAN:
@@ -158,13 +161,16 @@ class AuthRequest(BaseModel):
     password: str
     name: Optional[str] = None
 
+
 class FileData(BaseModel):
     filename: str
     source_code: str
 
+
 class BatchSubmission(BaseModel):
     files: List[FileData]
     threshold: float = 80.0
+
 
 class CodeSubmission(BaseModel):
     source_code_1: str
@@ -178,6 +184,7 @@ class CodeSubmission(BaseModel):
 def health_check():
     return {
         "status": "ok",
+        "supported_languages": ["cpp", "python"],
         "active_job": ACTIVE_JOB_ID is not None,
         "jobs_in_memory": len(JOBS),
     }
@@ -299,22 +306,22 @@ def start_background_scan(
         if ACTIVE_JOB_ID is not None:
             raise HTTPException(
                 status_code=409,
-                detail="Another scan is already in progress. Please wait for it to finish."
+                detail="Another scan is already in progress. Please wait for it to finish.",
             )
         job_id = str(uuid.uuid4())
         ACTIVE_JOB_ID = job_id
         JOBS[job_id] = {
-          "job_id": job_id,
-          "status": "running",
-          "progress": 0,
-          "message": "Starting scan...",
-          "scan_name": scan_name,
-          "threshold": threshold,
-          "saved_to_history": user_id is not None,
-          "claimed_by": [user_id] if user_id is not None else [],
-          "result": None,
-          "error": None,
-          "finished_at": None,
+            "job_id": job_id,
+            "status": "running",
+            "progress": 0,
+            "message": "Starting scan...",
+            "scan_name": scan_name,
+            "threshold": threshold,
+            "saved_to_history": user_id is not None,
+            "claimed_by": [user_id] if user_id is not None else [],
+            "result": None,
+            "error": None,
+            "finished_at": None,
         }
 
     worker = threading.Thread(
@@ -333,7 +340,7 @@ def compare_code(submission: CodeSubmission):
        len(submission.source_code_2.encode("utf-8")) > MAX_SINGLE_FILE_BYTES:
         raise HTTPException(status_code=413, detail="Single file exceeds 512 KB limit.")
 
-    lang = "python" if submission.language.lower() == "python" else "cpp"
+    lang = "python" if submission.language.strip().lower() in ("python", "py") else "cpp"
     fp1 = analyze_code(submission.source_code_1, lang=lang)
     fp2 = analyze_code(submission.source_code_2, lang=lang)
     score, match1, match2 = compare_universal_fingerprints(fp1, fp2, include_highlights=True)
@@ -351,13 +358,15 @@ def compare_batch(
     current_user: Optional[User] = Depends(get_optional_user),
 ):
     if len(submission.files) < 2:
-        raise HTTPException(status_code=400, detail="Please upload at least 2 C++ files.")
+        raise HTTPException(status_code=400, detail="Please upload at least 2 supported source files (.cpp, .py).")
     if len(submission.files) > MAX_FILES_PER_SCAN:
         raise HTTPException(status_code=413, detail=f"Batch exceeds maximum limit of {MAX_FILES_PER_SCAN} files.")
 
     file_dict = {}
     total_bytes = 0
     for f in submission.files:
+        if not f.filename.lower().endswith(SUPPORTED_EXTENSIONS):
+            continue
         size = len(f.source_code.encode("utf-8"))
         if size > MAX_SINGLE_FILE_BYTES:
             continue
@@ -367,7 +376,10 @@ def compare_batch(
         file_dict[f.filename] = f.source_code
 
     if len(file_dict) < 2:
-        raise HTTPException(status_code=400, detail="At least 2 valid C++ files under 512 KB are required.")
+        raise HTTPException(
+            status_code=400,
+            detail="At least 2 valid source files (.cpp, .py) under 512 KB are required.",
+        )
 
     user_id = current_user.id if current_user else None
     return start_background_scan(
@@ -440,7 +452,8 @@ def get_history(
         }
         for s in scans
     ]
-    
+
+
 @app.post("/history/claim/{job_id}")
 def claim_guest_scan(
     job_id: str,
