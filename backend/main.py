@@ -448,7 +448,11 @@ def get_history(
             "total_comparisons": s.total_comparisons,
             "flagged_count": s.flagged_count,
             "boilerplate_ignored": s.boilerplate_ignored,
-            "created_at": s.created_at.isoformat(),
+            "created_at": (
+                s.created_at.isoformat() + "Z"
+                if s.created_at.tzinfo is None
+                else s.created_at.isoformat()
+            ),
         }
         for s in scans
     ]

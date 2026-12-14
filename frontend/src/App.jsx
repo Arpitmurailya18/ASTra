@@ -1144,7 +1144,15 @@ function App() {
                           {item.flagged_count}
                         </td>
                         <td style={{ color: '#94a3b8', fontSize: '13px' }}>
-                          {new Date(item.created_at).toLocaleString()}
+                          {new Date(item.created_at).toLocaleString('en-IN', {
+                            timeZone: 'Asia/Kolkata',
+                            day: '2-digit',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: true,
+                          })} IST
                         </td>
                         <td style={{ display: 'flex', gap: '8px' }}>
                           <button
@@ -1171,6 +1179,23 @@ function App() {
           </div>
         )}
       </main>
+
+      <footer className="app-footer">
+        <span>
+          © {new Date().getFullYear()} <strong>ASTra</strong> · Built by{' '}
+          <a href="https://github.com/Arpitmurailya18" target="_blank" rel="noreferrer">
+            Arpit Jatav
+          </a>
+        </span>
+        <div className="footer-links">
+          <a href="https://github.com/Arpitmurailya18/ASTra" target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+          <a href="https://www.linkedin.com/in/arpit-jatav/" target="_blank" rel="noreferrer">
+            LinkedIn
+          </a>
+        </div>
+      </footer>
 
       {/* Auth Modal */}
       {showAuthModal && (
